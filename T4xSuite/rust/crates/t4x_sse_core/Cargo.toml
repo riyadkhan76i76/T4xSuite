@@ -1,0 +1,10 @@
+[package]
+name = "t4x_sse_core"
+version = "0.1.0"
+edition = "2024"
+description = "Bounded, incremental Server-Sent Events parsing and serialization"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]

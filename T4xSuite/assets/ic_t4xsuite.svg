@@ -1,0 +1,169 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 485 545" width="485" height="545" fill="none">
+  <defs>
+    <!-- Deep Matte Navy Gradients -->
+    <linearGradient id="navyTop" x1="12" y1="140" x2="300" y2="39" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2D3746"/>
+      <stop offset="50%" stop-color="#3B4657"/>
+      <stop offset="100%" stop-color="#1E2631"/>
+    </linearGradient>
+
+    <linearGradient id="navyInner" x1="125" y1="207" x2="299" y2="368" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#121820"/>
+      <stop offset="55%" stop-color="#1B232E"/>
+      <stop offset="100%" stop-color="#10151C"/>
+    </linearGradient>
+
+    <linearGradient id="navyRightWall" x1="300" y1="40" x2="473" y2="218" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#252E3C"/>
+      <stop offset="60%" stop-color="#1A212B"/>
+      <stop offset="100%" stop-color="#2F3846"/>
+    </linearGradient>
+
+    <linearGradient id="navyCenterDiag" x1="242" y1="205" x2="412" y2="367" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1D2530"/>
+      <stop offset="55%" stop-color="#283240"/>
+      <stop offset="100%" stop-color="#161C24"/>
+    </linearGradient>
+
+    <!-- Brushed Champagne Gold Gradients -->
+    <linearGradient id="goldTopBar" x1="71" y1="176" x2="300" y2="40" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#DFC99E"/>
+      <stop offset="45%" stop-color="#F2E4C6"/>
+      <stop offset="85%" stop-color="#D4BC8E"/>
+      <stop offset="100%" stop-color="#B89E70"/>
+    </linearGradient>
+
+    <linearGradient id="goldLeftCap" x1="11" y1="140" x2="125" y2="208" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#EAD8B5"/>
+      <stop offset="60%" stop-color="#D9C398"/>
+      <stop offset="100%" stop-color="#B99F72"/>
+    </linearGradient>
+
+    <linearGradient id="goldLeftPillar" x1="70" y1="256" x2="125" y2="469" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C8B082"/>
+      <stop offset="35%" stop-color="#DFCA9F"/>
+      <stop offset="75%" stop-color="#B69C6E"/>
+      <stop offset="100%" stop-color="#8C744B"/>
+    </linearGradient>
+
+    <linearGradient id="goldRightCol" x1="242" y1="138" x2="301" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#9B8359"/>
+      <stop offset="45%" stop-color="#C5AD80"/>
+      <stop offset="100%" stop-color="#7A643F"/>
+    </linearGradient>
+
+    <linearGradient id="goldInnerBottom" x1="182" y1="309" x2="299" y2="306" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#B89F72"/>
+      <stop offset="50%" stop-color="#DEC89C"/>
+      <stop offset="100%" stop-color="#9A8258"/>
+    </linearGradient>
+
+    <linearGradient id="darkCrevice" x1="69" y1="252" x2="125" y2="207" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2E2518"/>
+      <stop offset="100%" stop-color="#4A3C28"/>
+    </linearGradient>
+
+    <!-- Oxidized Titanium / Weathered Stone-Metal Gradients -->
+    <linearGradient id="stoneTopRight" x1="358" y1="138" x2="473" y2="140" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#9E9385"/>
+      <stop offset="55%" stop-color="#C2B7A8"/>
+      <stop offset="100%" stop-color="#ABA091"/>
+    </linearGradient>
+
+    <linearGradient id="stoneRightSide" x1="364" y1="204" x2="473" y2="218" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4E4840"/>
+      <stop offset="100%" stop-color="#6B6257"/>
+    </linearGradient>
+
+    <linearGradient id="stoneDiagTop" x1="300" y1="203" x2="473" y2="332" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7D7367"/>
+      <stop offset="50%" stop-color="#9B9082"/>
+      <stop offset="100%" stop-color="#6D6459"/>
+    </linearGradient>
+
+    <linearGradient id="stoneDiagRight" x1="365" y1="254" x2="473" y2="405" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#534C43"/>
+      <stop offset="55%" stop-color="#423C35"/>
+      <stop offset="100%" stop-color="#2F2B26"/>
+    </linearGradient>
+
+    <linearGradient id="stoneLowerTop" x1="182" y1="437" x2="412" y2="367" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#877D71"/>
+      <stop offset="45%" stop-color="#B3A899"/>
+      <stop offset="80%" stop-color="#9A8F81"/>
+      <stop offset="100%" stop-color="#736A5F"/>
+    </linearGradient>
+
+    <linearGradient id="stoneBottomBase" x1="182" y1="502" x2="473" y2="405" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#37322C"/>
+      <stop offset="50%" stop-color="#4B443C"/>
+      <stop offset="100%" stop-color="#2A2621"/>
+    </linearGradient>
+
+    <!-- Subtle Brushed Metallic & Oxidized Grain Texture -->
+    <filter id="metallicGrain" x="0%" y="0%" width="100%" height="100%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.65" numOctaves="3" seed="7" result="noise"/>
+      <feColorMatrix type="matrix" values="
+        0 0 0 0 0.5
+        0 0 0 0 0.48
+        0 0 0 0 0.44
+        0 0 0 0.055 0" in="noise" result="coloredNoise"/>
+      <feComposite operator="in" in="coloredNoise" in2="SourceGraphic" result="clippedNoise"/>
+      <feBlend mode="overlay" in="SourceGraphic" in2="clippedNoise"/>
+    </filter>
+  </defs>
+
+  <g filter="url(#metallicGrain)" stroke-linejoin="round">
+    <!-- Upper-Right Oxidized Titanium Arm -->
+    <polygon points="415.3,105.5 473.0,140.3 364.5,204.5 358.0,138.6" fill="url(#stoneTopRight)"/>
+    <polygon points="473.0,140.3 473.5,218.2 364.5,204.5" fill="url(#stoneRightSide)"/>
+
+    <!-- Upper-Right Dark Matte Navy Wall -->
+    <polygon points="300.5,39.5 358.0,73.2 358.0,138.6 364.5,204.5 473.5,218.2 389.0,268.3 365.5,254.5 300.2,203.0 301.2,240.0" fill="url(#navyRightWall)"/>
+
+    <!-- Inner Left Deep Matte Navy Structure -->
+    <polygon points="125.0,207.5 242.8,138.3 242.4,205.5 182.3,240.4 182.4,309.2 183.5,370.5 299.5,306.5 299.0,368.0 245.1,402.0 181.9,437.2 124.8,469.5" fill="url(#navyInner)"/>
+
+    <!-- Inner Bottom Brushed Champagne Gold Bar -->
+    <polygon points="182.4,309.2 242.5,274.0 299.5,306.5 183.5,370.5" fill="url(#goldInnerBottom)"/>
+
+    <!-- Center-Right Diagonal Matte Navy Face -->
+    <polygon points="242.4,205.5 301.2,240.0 412.5,367.2 352.5,335.5 299.5,306.5 242.5,274.0" fill="url(#navyCenterDiag)"/>
+
+    <!-- Upper-Right Inner Brushed Gold Column -->
+    <polygon points="300.5,39.5 301.2,240.0 242.4,205.5 242.8,138.3" fill="url(#goldRightCol)"/>
+
+    <!-- Top-Left Matte Navy Slanted Bar -->
+    <polygon points="242.5,4.7 300.5,39.5 71.0,176.1 11.8,139.9" fill="url(#navyTop)"/>
+
+    <!-- Upper Brushed Champagne Gold Front Face -->
+    <polygon points="300.5,39.5 242.8,138.3 125.0,207.5 71.0,176.1" fill="url(#goldTopBar)"/>
+
+    <!-- Left Vertical Brushed Champagne Gold Pillar -->
+    <polygon points="69.8,256.5 125.0,207.5 124.8,469.5 69.6,435.7" fill="url(#goldLeftPillar)"/>
+
+    <!-- Crevice Shadow Under Left Gold Cap -->
+    <polygon points="11.3,216.5 69.8,252.5 125.0,207.5 69.8,256.5" fill="url(#darkCrevice)"/>
+
+    <!-- Leftmost Brushed Champagne Gold End-Cap -->
+    <polygon points="11.8,139.9 71.0,176.1 125.0,207.5 69.8,252.5 11.3,216.5" fill="url(#goldLeftCap)"/>
+
+    <!-- Lower-Right Oxidized Titanium Top Face -->
+    <polygon points="181.9,437.2 245.1,402.0 299.0,368.0 352.5,335.5 412.5,367.2 181.8,502.5" fill="url(#stoneLowerTop)"/>
+
+    <!-- Bottom-Most Oxidized Titanium Base -->
+    <polygon points="181.8,502.5 412.5,367.2 472.8,405.5 242.6,539.2" fill="url(#stoneBottomBase)"/>
+
+    <!-- Right-Center Diagonal Titanium Arm (Top Face) -->
+    <polygon points="300.2,203.0 365.5,254.5 473.1,332.5 412.5,367.2 301.2,240.0" fill="url(#stoneDiagTop)"/>
+
+    <!-- Right-Center Diagonal Titanium Arm (Side Bevel) -->
+    <polygon points="365.5,254.5 473.1,332.5 472.8,405.5 412.5,367.2" fill="url(#stoneDiagRight)"/>
+
+    <!-- Crisp Specular Architectural Bevel Highlights -->
+    <polyline points="71.0,176.1 300.5,39.5 301.2,240.0" stroke="#FFF7E4" stroke-opacity="0.45" stroke-width="0.9"/>
+    <polyline points="11.8,139.9 71.0,176.1 125.0,207.5 124.8,469.5" stroke="#FFF4DC" stroke-opacity="0.38" stroke-width="0.85"/>
+    <polyline points="181.8,502.5 412.5,367.2 473.1,332.5" stroke="#E8DFD1" stroke-opacity="0.35" stroke-width="0.85"/>
+    <polyline points="182.3,240.4 242.4,205.5 242.5,274.0" stroke="#9EB0C7" stroke-opacity="0.28" stroke-width="0.75"/>
+  </g>
+</svg>

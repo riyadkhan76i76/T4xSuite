@@ -1,0 +1,5 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+    <!-- Original gripfire-inspired curling flame silhouette. -->
+    <path android:fillColor="#FFFFFFFF" android:pathData="M13 1.5C14.8 6.2 7.1 7.1 9.5 12.2C10.1 10.1 12.2 9.1 13.6 7.7C13.3 11.4 19.5 12.1 19.5 16.4C19.5 20.1 16.1 22.5 12.2 22.5C7.7 22.5 4.5 19.6 4.5 15.6C4.5 12.9 6 10.9 7.6 9.3C6.9 13.2 7.4 15 9 16.1C7.7 9.7 16 7.7 13 1.5ZM12.6 14.1C13.6 17.1 10.3 17.3 10.3 19.2C10.3 20.4 11.2 21 12.4 21C14.2 21 15.3 19.8 15.3 18.3C15.3 16.6 13.9 15.5 12.6 14.1Z" android:fillType="evenOdd" />
+</vector>
