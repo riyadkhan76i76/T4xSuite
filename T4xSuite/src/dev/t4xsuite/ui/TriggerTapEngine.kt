@@ -590,7 +590,8 @@ object TriggerTapEngine {
                 val hObj = hay.asJsonObject
                 var allMatched = true
                 for (nk in nObj.keySet()) {
-                    val hv = findKeyDeep(hObj, nk, caseSensitive) ?: run {
+                    val hv = findKeyDeep(hObj, nk, caseSensitive)
+                    if (hv == null) {
                         allMatched = false
                         break
                     }
@@ -1166,7 +1167,7 @@ object TriggerTapEngine {
         val catCounts = HashMap<NetAssetCategory, Int>()
         NetAssetCategory.entries.forEach { catCounts[it] = 0 }
 
-        data class Enriched(
+        class Enriched(
             val ex: ProxyExchange,
             val tsMs: Long,
             val netCat: NetAssetCategory,
