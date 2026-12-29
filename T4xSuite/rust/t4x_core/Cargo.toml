@@ -1,0 +1,31 @@
+[package]
+name = "t4x_core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+t4x_net_core = { path = "../crates/t4x_net_core" }
+t4x_h2_core = { path = "../crates/t4x_h2_core" }
+t4x_ws_core = { path = "../crates/t4x_ws_core" }
+t4x_sse_core = { path = "../crates/t4x_sse_core" }
+t4x_grpc_core = { path = "../crates/t4x_grpc_core" }
+jni = "0.21"
+aho-corasick = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = { version = "1", default-features = false, features = ["std", "perf"] }
+mio = { version = "1", features = ["os-poll", "os-ext", "net"] }
+socket2 = "0.5"
+libc = "0.2"
+brotli-decompressor = { version = "6", default-features = false }
+ruzstd = { version = "0.9", default-features = false, features = ["std", "hash"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "unwind"
+strip = true

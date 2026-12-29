@@ -1,0 +1,11 @@
+<!-- Font Awesome Free 6.7.2 by @fontawesome, Copyright 2024 Fonticons, Inc.
+     Icons: CC BY 4.0, https://fontawesome.com/license/free
+     Source: https://github.com/FortAwesome/Font-Awesome/blob/6.7.2/svgs/brands/uikit.svg
+     Adaptation: white fill, uniform 512-to-24 scaling, centered horizontally, 22dp Android VectorDrawable. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="22dp" android:height="22dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <group android:scaleX="0.046875" android:scaleY="0.046875" android:translateX="1.5">
+        <path android:fillColor="#FFFFFFFF" android:pathData="M443.9 128v256L218 512 0 384V169.7l87.6 45.1v117l133.5 75.5 135.8-75.5v-151l-101.1-57.6 87.6-53.1L443.9 128zM308.6 49.1L223.8 0l-88.6 54.8 86 47.3 87.4-53z" />
+    </group>
+</vector>

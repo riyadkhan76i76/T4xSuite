@@ -1,0 +1,11 @@
+[package]
+name = "t4x_ws_core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "A dependency-free Sans-I/O WebSocket frame and message codec"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]

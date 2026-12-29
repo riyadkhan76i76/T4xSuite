@@ -1,0 +1,11 @@
+<resources>
+    <style name="T4xTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:colorAccent">@color/liquid_accent</item>
+        <item name="android:windowBackground">@color/liquid_background</item>
+        <item name="android:statusBarColor">@color/liquid_background</item>
+        <item name="android:navigationBarColor">@color/liquid_background</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+</resources>
