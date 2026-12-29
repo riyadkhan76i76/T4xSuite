@@ -10,6 +10,7 @@ import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.regex.Pattern
 import kotlin.math.abs
 import kotlin.math.floor
@@ -253,6 +254,7 @@ object TriggerTapEngine {
     private val TIME_HMS_RX = Pattern.compile("(\\d{1,2}):(\\d{2}):(\\d{2})(?:\\.(\\d{1,3}))?")
     private val B64_CAND_RX = Pattern.compile("\\b[A-Za-z0-9+/]{24,}={0,2}\\b")
     private val EVENT_VAL_RX = Pattern.compile("^[a-zA-Z_][a-zA-Z0-9_.-]{2,32}$")
+    private val kvRegexCache = ConcurrentHashMap<String, Pattern>()
 
     private val CAT_PRIORITY = mapOf(
         "FULL-WS" to 95,
@@ -640,6 +642,30 @@ object TriggerTapEngine {
         return false
     }
 
+    /** Returns true when a rule may require JSON parsing or KV/JSONPath lookup. */
+    fun needsJsonParsing(pattern: String, mode: String): Boolean {
+        val clean = pattern.trim()
+        if (clean.isEmpty() || mode == "regex" || mode == "exact") return false
+        if (mode == "json") return true
+        val c0 = clean[0]
+        if (c0 == '{' || c0 == '[' || c0 == '$') return true
+        if (JSON_KV_START_RX.matcher(clean).find()) return true
+        return parseKvCond(clean) != null
+    }
+
+    private fun getCachedKvPattern(path: String, caseSensitive: Boolean): Pattern {
+        val key = (if (caseSensitive) "1:" else "0:") + path
+        val cached = kvRegexCache[key]
+        if (cached != null) return cached
+        if (kvRegexCache.size > 96) kvRegexCache.clear()
+        val compiled = Pattern.compile(
+            "\\b${Pattern.quote(path)}\\b\\s*(?:==|=|:)\\s*\"?([^\",\\s}\\]]+)\"?",
+            if (caseSensitive) 0 else Pattern.CASE_INSENSITIVE,
+        )
+        kvRegexCache[key] = compiled
+        return compiled
+    }
+
     /** Unified TriggerTap matcher supporting \x1e SignalR frames, JSON subset, KV, JSONPath, regex, exact, contains. */
     fun matchesRule(
         pattern: String,
@@ -648,6 +674,7 @@ object TriggerTapEngine {
         rawText: String,
         lowerText: String,
         compiledRegex: Pattern?,
+        preParsedJson: List<JsonElement>? = null,
     ): Boolean {
         val clean = pattern.trim()
         if (clean.isEmpty()) return false
@@ -678,43 +705,58 @@ object TriggerTapEngine {
             return TOKEN_SPLIT_RX.split(hs).any { it == needle }
         }
 
-        val jsonObjs = if (rawText.contains('{') || rawText.contains('[')) extractAllJsonObjects(rawText, 4) else emptyList()
+        val isJsonOrKv = mode == "json" ||
+            clean.startsWith("{") ||
+            clean.startsWith("[") ||
+            clean.startsWith("$.") ||
+            clean.startsWith("$..") ||
+            clean.startsWith("$[") ||
+            JSON_KV_START_RX.matcher(clean).find()
 
-        // JSONPath ($.foo.bar or $..foo)
-        if (clean.startsWith("$.") || clean.startsWith("$..") || clean.startsWith("$[")) {
-            val isDeep = clean.startsWith("$..")
-            val key = clean.removePrefix("$..").substringBefore('.').substringBefore('[')
-            for (jo in jsonObjs) {
-                if (isDeep && key.isNotEmpty() && findKeyDeep(jo, key, caseSensitive) != null) return true
-                if (!isDeep && lookupJsonPath(jo, clean, caseSensitive) != null) return true
-            }
-            return false
-        }
+        // Ultra-fast path for plain contains rules: skip JSON parsing & KV regex entirely!
+        val kv = if (isJsonOrKv || clean.contains('=') || clean.contains('<') || clean.contains('>')) {
+            parseKvCond(clean)
+        } else null
 
-        // KV comparison (e.g. state=3, mult>=2.0)
-        val kv = parseKvCond(clean)
-        if (kv != null) {
-            for (jo in jsonObjs) {
-                val v = lookupJsonPath(jo, kv.path, caseSensitive) ?: findKeyDeep(jo, kv.path, caseSensitive)
-                if (v != null && evalKvComparison(v, kv.op, kv.expectedRaw, caseSensitive)) return true
-            }
-            val eqVal = Pattern.compile(
-                "\\b${Pattern.quote(kv.path)}\\b\\s*(?:==|=|:)\\s*\"?([^\",\\s}\\]]+)\"?",
-                if (caseSensitive) 0 else Pattern.CASE_INSENSITIVE,
-            ).matcher(rawText)
-            if (eqVal.find()) {
-                val found = eqVal.group(1).orEmpty()
-                if (evalKvComparison(JsonPrimitive(found), kv.op, kv.expectedRaw, caseSensitive)) return true
-            }
-        }
+        if (isJsonOrKv || kv != null) {
+            val jsonObjs = preParsedJson ?: if (rawText.contains('{') || rawText.contains('[')) {
+                extractAllJsonObjects(rawText, 3)
+            } else emptyList()
 
-        // Deep JSON subset matching (e.g. {"event":"crash"} or "event":"crash")
-        val tagJson = parseTagJson(clean)
-        if (tagJson != null && jsonObjs.isNotEmpty()) {
-            for (jo in jsonObjs) {
-                if (jsonValuesMatch(jo, tagJson, caseSensitive)) return true
+            // JSONPath ($.foo.bar or $..foo)
+            if (clean.startsWith("$.") || clean.startsWith("$..") || clean.startsWith("$[")) {
+                val isDeep = clean.startsWith("$..")
+                val key = clean.removePrefix("$..").substringBefore('.').substringBefore('[')
+                for (jo in jsonObjs) {
+                    if (isDeep && key.isNotEmpty() && findKeyDeep(jo, key, caseSensitive) != null) return true
+                    if (!isDeep && lookupJsonPath(jo, clean, caseSensitive) != null) return true
+                }
+                return false
             }
-            if (mode == "json") return false
+
+            // KV comparison (e.g. state=3, mult>=2.0)
+            if (kv != null) {
+                for (jo in jsonObjs) {
+                    val v = lookupJsonPath(jo, kv.path, caseSensitive) ?: findKeyDeep(jo, kv.path, caseSensitive)
+                    if (v != null && evalKvComparison(v, kv.op, kv.expectedRaw, caseSensitive)) return true
+                }
+                val eqVal = getCachedKvPattern(kv.path, caseSensitive).matcher(rawText)
+                if (eqVal.find()) {
+                    val found = eqVal.group(1).orEmpty()
+                    if (evalKvComparison(JsonPrimitive(found), kv.op, kv.expectedRaw, caseSensitive)) return true
+                }
+            }
+
+            // Deep JSON subset matching (e.g. {"event":"crash"} or "event":"crash")
+            if (isJsonOrKv) {
+                val tagJson = parseTagJson(clean)
+                if (tagJson != null && jsonObjs.isNotEmpty()) {
+                    for (jo in jsonObjs) {
+                        if (jsonValuesMatch(jo, tagJson, caseSensitive)) return true
+                    }
+                    if (mode == "json") return false
+                }
+            }
         }
 
         // Fast substring, unescaped quotes, and whitespace-compact matching
@@ -725,7 +767,7 @@ object TriggerTapEngine {
             return true
         }
         val compactNeedle = needle.replace(Regex("\\s+"), "")
-        if (compactNeedle.length >= 3 && hs.replace(Regex("\\s+"), "").contains(compactNeedle)) return true
+        if (compactNeedle.length >= 3 && hs.length <= 24_000 && hs.replace(Regex("\\s+"), "").contains(compactNeedle)) return true
         return false
     }
 
@@ -800,8 +842,14 @@ object TriggerTapEngine {
             (u.rawPath ?: "/").ifEmpty { "/" } + (u.rawQuery?.let { "?$it" } ?: "")
         }.getOrNull() ?: "/"
 
-    fun bodyTextOf(ex: ProxyExchange, maxBytes: Int = 8192): String {
-        val bodyPart = if (ex.responseBody.isNotEmpty()) {
+    fun isBinaryExchange(ex: ProxyExchange): Boolean {
+        val m = ex.responseMime.lowercase(Locale.ROOT)
+        return m.startsWith("image/") || m.startsWith("audio/") || m.startsWith("video/") || m.startsWith("font/") || m.contains("wasm")
+    }
+
+    fun bodyTextOf(ex: ProxyExchange, maxBytes: Int = 4096): String {
+        val binary = isBinaryExchange(ex)
+        val bodyPart = if (!binary && ex.responseBody.isNotEmpty()) {
             String(ex.responseBody, 0, min(ex.responseBody.size, maxBytes), StandardCharsets.UTF_8)
         } else ""
         val streamPart = if (ex.streamLog.isNotEmpty()) {
@@ -982,9 +1030,14 @@ object TriggerTapEngine {
         return out
     }
 
-    /** TriggerTap discoverNonMultiplierTags-style scanner across HTTP, WebSocket streamLog, JSON & XML. */
+    /** TriggerTap discoverNonMultiplierTags-style scanner across recent HTTP, WebSocket streamLog, JSON & XML. */
     fun discoverLiveTags(exchanges: List<ProxyExchange>): List<DiscoveredLiveTag> {
-        val ordered = exchanges.filter { !isNetNoiseAssetUrl(it.target) }.sortedBy { it.id }
+        val ordered = exchanges
+            .asSequence()
+            .filter { !isNetNoiseAssetUrl(it.target) && !isBinaryExchange(it) }
+            .sortedBy { it.id }
+            .toList()
+            .let { if (it.size > 60) it.takeLast(60) else it }
         if (ordered.isEmpty()) return emptyList()
 
         val roundById = HashMap<Long, Int>()
@@ -1000,7 +1053,7 @@ object TriggerTapEngine {
             roundById[ex.id] = curRound
             roundEndMs[curRound] = tMs
             lastMs = tMs
-            val body = bodyTextOf(ex, 1200)
+            val body = bodyTextOf(ex, 800)
             if (isCrashLikeTagText("${pathOf(ex)}\n$body")) {
                 roundEndMs[curRound] = tMs
                 curRound++
@@ -1037,16 +1090,16 @@ object TriggerTapEngine {
                 record(cleanPath, "API-SIG", rIdx, deltaMs, "${ex.method} ${pathOf(ex)}")
             }
 
-            // Inspect response body AND individual lines of live streamLog (WS/SSE frames)
-            val chunks = ArrayList<String>()
+            // Inspect bounded response body AND unique recent lines of live streamLog (WS/SSE frames)
+            val chunks = LinkedHashSet<String>()
             if (ex.responseBody.isNotEmpty()) {
-                chunks.add(String(ex.responseBody, 0, min(ex.responseBody.size, 8192), StandardCharsets.UTF_8))
+                chunks.add(String(ex.responseBody, 0, min(ex.responseBody.size, 4096), StandardCharsets.UTF_8))
             }
             if (ex.streamLog.isNotEmpty()) {
-                val tail = if (ex.streamLog.length > 12_000) ex.streamLog.substring(ex.streamLog.length - 12_000) else ex.streamLog
-                tail.split('\n', '\u001e').takeLast(24).forEach { ln ->
+                val tail = if (ex.streamLog.length > 6_000) ex.streamLog.substring(ex.streamLog.length - 6_000) else ex.streamLog
+                tail.split('\n', '\u001e').takeLast(12).forEach { ln ->
                     val tr = ln.trim()
-                    if (tr.isNotEmpty()) chunks.add(tr)
+                    if (tr.isNotEmpty() && tr.length <= 4000) chunks.add(tr)
                 }
             }
 
@@ -1116,11 +1169,23 @@ object TriggerTapEngine {
 
     fun extractAllCrashMultipliers(exchanges: List<ProxyExchange>): List<Double> {
         val out = ArrayList<Double>()
-        for (ex in exchanges.sortedBy { it.id }) {
-            val m = extractCrashMultiplierFromPacket(bodyTextOf(ex, 6000))
+        val recent = exchanges
+            .asSequence()
+            .filter { !isNetNoiseAssetUrl(it.target) && !isBinaryExchange(it) }
+            .sortedBy { it.id }
+            .toList()
+            .let { if (it.size > 120) it.takeLast(120) else it }
+        for (ex in recent) {
+            val txt = bodyTextOf(ex, 3000)
+            if (txt.isEmpty()) continue
+            val low = txt.lowercase(Locale.ROOT)
+            if (!low.contains("crash") && !low.contains("mult") && !low.contains("coef") && !low.contains("bust") && !low.contains("final") && !low.contains("stop")) {
+                continue
+            }
+            val m = extractCrashMultiplierFromPacket(txt)
             if (m in 1.0..100000.0) out.add((m * 100.0).roundToInt() / 100.0)
         }
-        return if (out.size > 200) out.takeLast(200) else out
+        return out
     }
 
     fun computeCrashRangeDistribution(multipliers: List<Double>): CrashRangeDistStats {
@@ -1178,16 +1243,21 @@ object TriggerTapEngine {
             val isCrash: Boolean,
         )
 
-        val ordered = exchanges.filter { !isNetNoiseAssetUrl(it.target) }.sortedBy { it.id }
+        val ordered = exchanges
+            .asSequence()
+            .filter { !isNetNoiseAssetUrl(it.target) }
+            .sortedBy { it.id }
+            .toList()
+            .let { if (it.size > 100) it.takeLast(100) else it }
         val enriched = ordered.mapIndexed { idx, ex ->
             val cat = classifyCategory(ex)
             catCounts[cat] = (catCounts[cat] ?: 0) + 1
             val (fn, cp) = cleanPathParts(pathOf(ex))
-            val body = bodyTextOf(ex, 4096)
-            val sigs = extractSemanticTags(body)
+            val body = bodyTextOf(ex, 2048)
+            val sigs = if (body.isNotEmpty() && !isBinaryExchange(ex)) extractSemanticTags(body) else emptyList()
             val hint = sigs.firstOrNull()?.tag ?: cp
-            val cm = extractCrashMultiplierFromPacket(body)
-            val isCrash = cm >= 1.0 || isCrashLikeTagText("${pathOf(ex)}\n${body.take(1200)}")
+            val cm = if (body.isNotEmpty()) extractCrashMultiplierFromPacket(body) else 0.0
+            val isCrash = cm >= 1.0 || isCrashLikeTagText("${pathOf(ex)}\n${body.take(800)}")
             Enriched(ex, parseTimeMs(ex.time, idx.toLong()), cat, fn, cp, hint, cm, isCrash)
         }
 
@@ -1259,13 +1329,16 @@ object TriggerTapEngine {
             val pct = cr.crashHits.toDouble() / totalCrashes
             add(cr.candidateTag, cr.netCat.label, (20 + pct * 45 + if (cr.crashHits >= 2) 15 else 0).roundToInt(), cr.crashHits, cr.avgDeltaMs)
         }
-        for (ex in exchanges.take(100)) {
-            if (isNetNoiseAssetUrl(ex.target)) continue
+        for (ex in exchanges.take(50)) {
+            if (isNetNoiseAssetUrl(ex.target) || isBinaryExchange(ex)) continue
             val cat = classifyCategory(ex)
             val (_, cp) = cleanPathParts(pathOf(ex))
             if (cp != "/") add(cp, cat.label, 8)
-            for (s in extractSemanticTags(bodyTextOf(ex, 4096)).take(4)) {
-                add(s.tag, if (cat == NetAssetCategory.WS) "WS" else "Fetch/XHR", 16)
+            val body = bodyTextOf(ex, 2048)
+            if (body.isNotEmpty()) {
+                for (s in extractSemanticTags(body).take(4)) {
+                    add(s.tag, if (cat == NetAssetCategory.WS) "WS" else "Fetch/XHR", 16)
+                }
             }
         }
         return agg.entries.map { (tag, a) ->

@@ -22,6 +22,7 @@ import { RepeaterTab } from './components/RepeaterTab';
 import { HubTab } from './components/HubTab';
 import { AboutTab } from './components/AboutTab';
 import { TagOverlay } from './components/TagOverlay';
+import { trafficWorker } from './lib/trafficWorkerClient';
 import type { TrafficExchange } from './types';
 
 const DEFAULT_REPEATER_REQ = `GET /get HTTP/1.1
@@ -74,11 +75,31 @@ export function App() {
     return () => clearTimeout(t);
   }, [toast]);
 
+  const pendingRecordRef = React.useRef<Exchange[]>([]);
+  const rafFlushRef = React.useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (rafFlushRef.current !== null) cancelAnimationFrame(rafFlushRef.current);
+    };
+  }, []);
+
   const recordExchange = (ex: Exchange) => {
-    setExchanges((prev) => [ex, ...prev].slice(0, 10000));
+    trafficWorker.appendExchange(ex);
+    pendingRecordRef.current.unshift(ex);
+    if (rafFlushRef.current !== null) return;
+    rafFlushRef.current = requestAnimationFrame(() => {
+      rafFlushRef.current = null;
+      const batch = pendingRecordRef.current;
+      pendingRecordRef.current = [];
+      if (batch.length === 0) return;
+      setExchanges((prev) => [...batch, ...prev].slice(0, 10000));
+    });
   };
 
   const handleLoadExchanges = (next: Exchange[], replace: boolean, message: string) => {
+    if (replace) trafficWorker.syncExchanges(next);
+    else trafficWorker.appendExchanges(next, true);
     setExchanges((prev) => (replace ? next : [...next, ...prev].slice(0, 10000)));
     notify(message);
   };
@@ -217,10 +238,13 @@ export function App() {
               exchanges={exchanges}
               onLoadExchanges={handleLoadExchanges}
               onDeleteExchange={(id) => {
+                trafficWorker.deleteExchange(id);
                 setExchanges((prev) => prev.filter((ex) => ex.id !== id));
                 notify('Deleted exchange.');
               }}
               onClearExchanges={() => {
+                pendingRecordRef.current = [];
+                trafficWorker.clearExchanges();
                 setExchanges([]);
                 notify('History cleared.');
               }}

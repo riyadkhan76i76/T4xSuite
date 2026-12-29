@@ -53,16 +53,16 @@ import {
 } from '../lib/triggerTapEngine';
 import {
   NET_CAT_LIST,
-  buildPreCrashSequenceReport,
   computeCrashRangeDistribution,
   computeHistoricalTagPredictions,
-  discoverLiveTags,
   evaluateUcmieSnapshot,
-  extractAllCrashMultipliers,
-  runDeepMultiSourceScan,
   suggestTagsForContent,
+  type DiscoveredLiveTag,
+  type MultiSourceTagCandidate,
   type NetAssetCategory,
+  type PreCrashSequenceReport,
 } from '../lib/triggerTapAnalytics';
+import { trafficWorker } from '../lib/trafficWorkerClient';
 
 type MatchMode = TagMatchMode;
 type V5PanelTab = 'find' | 'seq' | 'deep' | 'dist' | 'hist' | 'ucmie';
@@ -1135,8 +1135,37 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
     }
   };
 
-  // TriggerTap v5.0 local passive analytics memos
-  const liveDiscoveredTags = useMemo(() => discoverLiveTags(exchanges), [exchanges]);
+  // TriggerTap v5.0 background Web Worker analytics (non-blocking UI)
+  const analyticsSeqRef = useRef(0);
+  const [workerAnalytics, setWorkerAnalytics] = useState<{
+    liveDiscoveredTags: DiscoveredLiveTag[];
+    seqReport: PreCrashSequenceReport;
+    crashMults: number[];
+    deepCandidates: MultiSourceTagCandidate[];
+  }>({
+    liveDiscoveredTags: [],
+    seqReport: {
+      sequences: [],
+      topAssets: [],
+      chains: [],
+      categoryCounts: { WS: 0, FETCH_XHR: 0, JS: 0, CSS: 0, DOC: 0, WASM: 0, FONT: 0, MEDIA: 0 },
+    },
+    crashMults: [],
+    deepCandidates: [],
+  });
+
+  useEffect(() => {
+    const seq = ++analyticsSeqRef.current;
+    const timer = setTimeout(() => {
+      void trafficWorker.analyzeTags(exchanges, seqLookbackMs).then((res) => {
+        if (seq !== analyticsSeqRef.current) return;
+        setWorkerAnalytics(res);
+      });
+    }, 80);
+    return () => clearTimeout(timer);
+  }, [exchanges, seqLookbackMs]);
+
+  const { liveDiscoveredTags, seqReport, crashMults, deepCandidates } = workerAnalytics;
 
   const filteredLiveTags = useMemo(() => {
     return liveDiscoveredTags.filter((t) => {
@@ -1147,19 +1176,7 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
     });
   }, [findFilter, liveDiscoveredTags]);
 
-  const seqReport = useMemo(
-    () => buildPreCrashSequenceReport(exchanges, seqLookbackMs),
-    [exchanges, seqLookbackMs],
-  );
-
-  const crashMults = useMemo(() => extractAllCrashMultipliers(exchanges), [exchanges]);
-
   const distStats = useMemo(() => computeCrashRangeDistribution(crashMults), [crashMults]);
-
-  const deepCandidates = useMemo(
-    () => runDeepMultiSourceScan(exchanges, seqReport),
-    [exchanges, seqReport],
-  );
 
   const histPredictions = useMemo(
     () => computeHistoricalTagPredictions(seqReport, Math.max(1, histMinSamples), Math.max(0, Math.min(100, histMinConf))),

@@ -1,8 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { FolderTree, Plus, Shield, Wrench, X } from 'lucide-react';
 import type { Exchange, MatchReplaceRule, MatchReplaceType, PausedExchange } from '../core/types';
 import { MATCH_REPLACE_LABELS, validateMatchReplaceRule } from '../core/matchReplace';
 import { RULES } from '../core/har';
+import { trafficWorker, type SitemapGroupData } from '../lib/trafficWorkerClient';
 
 interface ProxyTabProps {
   proxyEnabled: boolean;
@@ -49,20 +50,17 @@ export const ProxyTab: React.FC<ProxyTabProps> = ({
   const [editedDrafts, setEditedDrafts] = useState<Record<string, string>>({});
 
   const activeCount = rules.filter((r) => r.enabled).length;
+  const sitemapSeqRef = useRef(0);
+  const [sitemapGroups, setSitemapGroups] = useState<SitemapGroupData[]>([]);
 
-  const sitemapGroups = useMemo(() => {
-    const map = new Map<string, { host: string; paths: Map<string, Exchange> }>();
-    for (const ex of exchanges) {
-      let group = map.get(ex.host);
-      if (!group) {
-        group = { host: ex.host, paths: new Map() };
-        map.set(ex.host, group);
-      }
-      const key = `${ex.method} ${ex.path}`;
-      if (!group.paths.has(key)) group.paths.set(key, ex);
-    }
-    return Array.from(map.values()).sort((a, b) => a.host.localeCompare(b.host));
-  }, [exchanges]);
+  useEffect(() => {
+    if (section !== 'sitemap') return;
+    const seq = ++sitemapSeqRef.current;
+    void trafficWorker.buildSitemap(exchanges).then((groups) => {
+      if (seq !== sitemapSeqRef.current) return;
+      setSitemapGroups(groups);
+    });
+  }, [section, exchanges]);
 
   const addRule = () => {
     const candidate: MatchReplaceRule = {
@@ -412,10 +410,10 @@ export const ProxyTab: React.FC<ProxyTabProps> = ({
                   <strong style={{ color: 'var(--gold)', fontFamily: 'var(--mono)', fontSize: 12.5 }}>
                     {group.host}
                   </strong>
-                  <span className="muted">{group.paths.size} paths</span>
+                  <span className="muted">{group.entries.length} paths</span>
                 </div>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  {Array.from(group.paths.values()).map((ex) => (
+                  {group.entries.map((ex) => (
                     <div key={`${ex.method}-${ex.path}`} className="row-between">
                       <div className="row" style={{ gap: 6, minWidth: 0 }}>
                         <span style={{ fontFamily: 'var(--mono)', fontSize: 11, fontWeight: 700 }}>

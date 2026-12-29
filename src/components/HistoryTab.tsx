@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Download,
   Filter,
@@ -9,9 +9,10 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type { Exchange, ProtocolFilter } from '../core/types';
-import { RULES, buildMarkdownReport, computeFindings, parseHarJson } from '../core/har';
+import type { Exchange, Finding, ProtocolFilter } from '../core/types';
+import { RULES, buildMarkdownReport } from '../core/har';
 import { exchangeToRawRequest, formatBytes, methodColorHex, prettyPrintBody, statusColorHex } from '../core/httpEditor';
+import { trafficWorker } from '../lib/trafficWorkerClient';
 
 interface HistoryTabProps {
   exchanges: Exchange[];
@@ -23,7 +24,7 @@ interface HistoryTabProps {
   onNotify: (msg: string) => void;
 }
 
-const STATIC_RE = /\.(png|jpe?g|gif|svg|ico|webp|woff2?|ttf|eot|css)(\?|$)/i;
+const PAGE_SIZE = 120;
 
 export const HistoryTab: React.FC<HistoryTabProps> = ({
   exchanges,
@@ -35,6 +36,7 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({
   onNotify,
 }) => {
   const fileRef = useRef<HTMLInputElement>(null);
+  const filterSeqRef = useRef(0);
   const [protocol, setProtocol] = useState<ProtocolFilter>('all');
   const [search, setSearch] = useState('');
   const [showFilters, setShowFilters] = useState(false);
@@ -43,33 +45,55 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({
   const [flaggedOnly, setFlaggedOnly] = useState(false);
   const [selected, setSelected] = useState<Exchange | null>(null);
   const [detailSide, setDetailSide] = useState<'request' | 'response'>('response');
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
 
-  const findings = useMemo(() => computeFindings(exchanges), [exchanges]);
-  const usedBytes = useMemo(
-    () => exchanges.reduce((sum, ex) => sum + ex.sizeBytes + ex.requestBody.length, 0),
-    [exchanges]
-  );
+  const [filteredIds, setFilteredIds] = useState<string[]>([]);
+  const [findings, setFindings] = useState<Finding[]>([]);
+  const [usedBytes, setUsedBytes] = useState(0);
+
+  const exchangeMap = useMemo(() => {
+    const map = new Map<string, Exchange>();
+    for (let i = 0; i < exchanges.length; i++) map.set(exchanges[i].id, exchanges[i]);
+    return map;
+  }, [exchanges]);
+
+  useEffect(() => {
+    const seq = ++filterSeqRef.current;
+    const delay = search.trim() ? 60 : 0;
+    const timer = setTimeout(() => {
+      void trafficWorker
+        .filterHistory({ protocol, hideStatic, flaggedOnly, search }, exchanges)
+        .then((res) => {
+          if (seq !== filterSeqRef.current) return;
+          setFilteredIds(res.ids);
+          setFindings(res.findings);
+          setUsedBytes(res.usedBytes);
+        });
+    }, delay);
+    return () => clearTimeout(timer);
+  }, [exchanges, protocol, hideStatic, flaggedOnly, search]);
+
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE);
+  }, [protocol, hideStatic, flaggedOnly, search]);
 
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return exchanges.filter((ex) => {
-      if (protocol !== 'all' && ex.protocol !== protocol) return false;
-      if (hideStatic && STATIC_RE.test(ex.path)) return false;
-      if (flaggedOnly && ex.rules.length === 0) return false;
-      if (q) {
-        const hay = `${ex.method} ${ex.host} ${ex.path} ${ex.status} ${ex.requestBody} ${ex.responseBody}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-  }, [exchanges, protocol, hideStatic, flaggedOnly, search]);
+    const out: Exchange[] = [];
+    for (let i = 0; i < filteredIds.length; i++) {
+      const ex = exchangeMap.get(filteredIds[i]);
+      if (ex) out.push(ex);
+    }
+    return out;
+  }, [filteredIds, exchangeMap]);
+
+  const visibleRows = useMemo(() => filtered.slice(0, visibleCount), [filtered, visibleCount]);
 
   const handleLoadDemo = async () => {
     try {
       const resp = await fetch('/api/demo-har');
       if (!resp.ok) throw new Error('Unable to load demo.har');
       const text = await resp.text();
-      const parsed = parseHarJson(text, 'demo');
+      const parsed = await trafficWorker.parseImportText(text, 'demo');
       onLoadExchanges(parsed, true, `Loaded ${parsed.length} demo exchanges.`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Demo load failed.');
@@ -97,13 +121,8 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({
     if (!file) return;
     try {
       const text = await file.text();
-      const raw = JSON.parse(text);
-      if (Array.isArray(raw)) {
-        onLoadExchanges(raw as Exchange[], true, `Loaded ${raw.length} exchanges from session.`);
-      } else {
-        const parsed = parseHarJson(text, 'har');
-        onLoadExchanges(parsed, true, `Imported ${parsed.length} exchanges from HAR.`);
-      }
+      const parsed = await trafficWorker.parseImportText(text, 'har');
+      onLoadExchanges(parsed, true, `Loaded ${parsed.length} exchanges.`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Invalid session/HAR file.');
     }
@@ -431,7 +450,7 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({
             <span>HOST / PATH</span>
             <span />
           </div>
-          {filtered.map((ex) => (
+          {visibleRows.map((ex) => (
             <button
               key={ex.id}
               className="glass-card"
@@ -503,6 +522,15 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({
               </span>
             </button>
           ))}
+          {filtered.length > visibleCount && (
+            <button
+              className="btn-glass"
+              style={{ alignSelf: 'center', marginTop: 4, fontSize: 12 }}
+              onClick={() => setVisibleCount((c) => c + PAGE_SIZE)}
+            >
+              Show {Math.min(PAGE_SIZE, filtered.length - visibleCount)} more ({filtered.length - visibleCount} remaining)
+            </button>
+          )}
         </div>
       )}
     </div>

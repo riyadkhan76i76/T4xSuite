@@ -138,6 +138,7 @@ class TagOverlayController(
         val caseSensitive: Boolean,
         val lowerPattern: String,
         val regex: Pattern?,
+        val needsJson: Boolean,
     )
 
     private data class LockedTarget(
@@ -296,18 +297,56 @@ class TagOverlayController(
     private var safeTop = 0
     private var safeBottom = 0
 
-    private var cachedExchanges: List<ProxyExchange> = emptyList()
-    private var cachedMatchedCount = 0
-    private val cachedExchangeTags = HashMap<Long, List<TagRule>>()
-    private val cachedTagCounts = HashMap<String, Int>()
+    @Volatile private var cachedExchanges: List<ProxyExchange> = emptyList()
+    @Volatile private var cachedMatchedCount = 0
+    @Volatile private var cachedExchangeTags: Map<Long, List<TagRule>> = emptyMap()
+    @Volatile private var cachedTagCounts: Map<String, Int> = emptyMap()
+    @Volatile private var cachedSuggestions: List<String> = emptyList()
+    private val timeFmt = java.text.SimpleDateFormat("HH:mm:ss", Locale.ROOT)
+
+    // Background job tracking & cached TriggerTap V5 analytics (zero main-thread blocking)
+    @Volatile private var matchJobGen = 0
+    @Volatile private var v5JobGen = 0
+    private var v5CacheKey = ""
+    private var v5DiscoveredTags: List<TriggerTapEngine.DiscoveredLiveTag> = emptyList()
+    private var v5SeqReport: TriggerTapEngine.PreCrashSequenceReport? = null
+    private var v5Multipliers: List<Double> = emptyList()
+    private var v5DeepCandidates: List<TriggerTapEngine.MultiSourceTagCandidate> = emptyList()
+    private var v5Loading = false
+
+    // Lightweight live-updated views inside Tags tab (avoid tearing down whole ScrollView)
+    private var liveMatchStatsView: TextView? = null
+    private var liveMatchNoteView: TextView? = null
+    private var liveMatchLogBox: LinearLayout? = null
+    private var v5ContentContainer: LinearLayout? = null
+
+    private var lastRenderedFilesSig = ""
+    private var lastFilesRenderAtMs = 0L
+    private var lastStreamLenSum = 0L
     private var pendingRefresh = false
     private val refreshRunnable = Runnable {
         pendingRefresh = false
-        if (!detached) {
-            recomputeMatches()
+        if (detached) return@Runnable
+        scheduleRecomputeMatches {
+            if (detached) return@scheduleRecomputeMatches
             updateBadgeAndStats()
-            if (isOpen && activeTab != OverlayTab.SCAN) {
-                renderActiveTab()
+            if (!isOpen) return@scheduleRecomputeMatches
+            when (activeTab) {
+                OverlayTab.TAGS -> {
+                    updateLiveMatchViews()
+                    // Refresh cached V5 analytics gently when panel is visible (throttled in ensureV5DataAsync)
+                    if (v5Panel != null) ensureV5DataAsync(forceIfStale = false)
+                }
+                OverlayTab.FILES -> {
+                    val now = SystemClock.elapsedRealtime()
+                    val sig = "${cachedExchanges.size}:${cachedExchanges.firstOrNull()?.id ?: 0L}:$cachedMatchedCount"
+                    if (sig != lastRenderedFilesSig && now - lastFilesRenderAtMs >= 900L) {
+                        lastRenderedFilesSig = sig
+                        lastFilesRenderAtMs = now
+                        renderActiveTab()
+                    }
+                }
+                else -> {}
             }
         }
     }
@@ -318,12 +357,17 @@ class TagOverlayController(
         val initial = runCatching { historyProvider() }.getOrDefault(emptyList())
         initial.forEach {
             seenTriggerIds.add(it.id)
-            lastStreamLogLenById[it.id] = it.streamLog.length
+            if (it.streamLog.isNotEmpty()) lastStreamLogLenById[it.id] = it.streamLog.length
         }
         cachedExchanges = initial
-        recomputeMatches()
         mountUi(activity)
         updateBadgeAndStats()
+        scheduleRecomputeMatches {
+            if (!detached) {
+                updateBadgeAndStats()
+                if (isOpen && activeTab == OverlayTab.TAGS) renderActiveTab()
+            }
+        }
     }
 
     private fun dp(value: Int): Int {
@@ -389,6 +433,7 @@ class TagOverlayController(
                 caseSensitive = t.caseSensitive,
                 lowerPattern = t.pattern.lowercase(Locale.ROOT),
                 regex = rx,
+                needsJson = TriggerTapEngine.needsJsonParsing(t.pattern, t.mode),
             )
         }
     }
@@ -420,6 +465,10 @@ class TagOverlayController(
         badgeView = null
         panelView = null
         bodyContainer = null
+        liveMatchStatsView = null
+        liveMatchNoteView = null
+        liveMatchLogBox = null
+        v5ContentContainer = null
         targetRingView = null
         pinOverlayView = null
         pickerBannerView = null
@@ -431,39 +480,49 @@ class TagOverlayController(
         val current = runCatching { historyProvider() }.getOrDefault(emptyList())
         val fresh = ArrayList<ProxyExchange>()
         val freshStreamDeltas = ArrayList<String>()
+        var streamLenSum = 0L
         for (ex in current) {
+            val sLen = ex.streamLog.length
+            if (sLen > 0) streamLenSum += sLen
             if (seenTriggerIds.add(ex.id)) {
                 fresh.add(ex)
-                lastStreamLogLenById[ex.id] = ex.streamLog.length
-            } else {
+                if (sLen > 0) lastStreamLogLenById[ex.id] = sLen
+            } else if (sLen > 0) {
                 // Live WebSocket / SSE frames append to ex.streamLog while keeping the same exchange id!
-                val curLen = ex.streamLog.length
                 val prevLen = lastStreamLogLenById[ex.id] ?: 0
-                if (curLen > prevLen) {
-                    val delta = ex.streamLog.substring(prevLen, curLen)
-                    lastStreamLogLenById[ex.id] = curLen
-                    if (delta.isNotBlank()) freshStreamDeltas.add(delta)
+                if (sLen > prevLen) {
+                    val delta = ex.streamLog.substring(prevLen, sLen)
+                    lastStreamLogLenById[ex.id] = sLen
+                    if (delta.isNotBlank() && freshStreamDeltas.size < 16) freshStreamDeltas.add(delta)
                 }
             }
         }
+        // Keep bounded map for old non-stream entries if history grows huge
+        if (lastStreamLogLenById.size > 400) {
+            val alive = current.asSequence().filter { it.streamLog.isNotEmpty() }.map { it.id }.toHashSet()
+            lastStreamLogLenById.keys.retainAll(alive)
+        }
         cachedExchanges = current
+        lastStreamLenSum = streamLenSum
 
         if (fresh.isNotEmpty() || freshStreamDeltas.isNotEmpty()) {
             // Auto reset 1x/R latch on crash marker (HTTP or live WS frame)
-            val sawCrash = fresh.any(::isCrashMarker) || freshStreamDeltas.any {
-                TriggerTapEngine.extractCrashMultiplierFromPacket(it) >= 1.0 || TriggerTapEngine.isCrashLikeTagText(it)
+            if (firedThisRound) {
+                val sawCrash = fresh.any(::isCrashMarker) || freshStreamDeltas.any {
+                    val low = it.lowercase(Locale.ROOT)
+                    (low.contains("crash") || low.contains("bust") || low.contains("final") || low.contains("end") || low.contains("mult") || low.contains("coef")) &&
+                        (TriggerTapEngine.extractCrashMultiplierFromPacket(it) >= 1.0 || TriggerTapEngine.isCrashLikeTagText(it))
+                }
+                if (sawCrash) firedThisRound = false
             }
-            if (firedThisRound && sawCrash) {
-                firedThisRound = false
-            }
-            if (watchingRounds) {
+            if (watchingRounds && fresh.isNotEmpty()) {
                 for (ex in fresh) {
                     if (seenRoundIds.add(ex.id)) {
                         activeRoundExchanges.add(ex)
                     }
                 }
             }
-            // Sub-millisecond match + click trigger path (runs on live WS deltas first, then new HTTP exchanges)
+            // Ultra-fast <1ms match + click trigger path (zero Base64 regex, single JSON parse per packet)
             if (armed) {
                 var triggered = false
                 for (delta in freshStreamDeltas) {
@@ -473,16 +532,20 @@ class TagOverlayController(
                     }
                 }
                 if (!triggered) {
-                    for (ex in fresh) {
-                        if (matchAndFire(buildHaystack(ex))) break
+                    for (ex in fresh.take(8)) {
+                        if (TriggerTapEngine.isBinaryExchange(ex)) continue
+                        if (matchAndFire(buildFastHaystack(ex))) break
                     }
+                }
+                if (triggered || matchClickLog.isNotEmpty()) {
+                    mainHandler.post { if (!detached && isOpen && activeTab == OverlayTab.TAGS) updateLiveMatchViews() }
                 }
             }
         }
 
         if (!pendingRefresh) {
             pendingRefresh = true
-            mainHandler.postDelayed(refreshRunnable, 120L)
+            mainHandler.postDelayed(refreshRunnable, 500L)
         }
     }
 
@@ -853,10 +916,15 @@ class TagOverlayController(
                 panel.y = (parent.height - h - dp(86) - safeBottom).toFloat().coerceAtLeast((safeTop + dp(12)).toFloat())
             }
         }
-        recomputeMatches()
         updateBadgeAndStats()
         updateTabBar()
         renderActiveTab()
+        scheduleRecomputeMatches {
+            if (!detached) {
+                updateBadgeAndStats()
+                if (isOpen && activeTab == OverlayTab.FILES) renderActiveTab()
+            }
+        }
     }
 
     private fun closePanel() {
@@ -889,10 +957,18 @@ class TagOverlayController(
     private fun renderActiveTab() {
         val ctx = activityRef.get() ?: return
         val body = bodyContainer ?: return
+        liveMatchStatsView = null
+        liveMatchNoteView = null
+        liveMatchLogBox = null
+        v5ContentContainer = null
         body.removeAllViews()
         when (activeTab) {
             OverlayTab.TAGS -> renderTagsTab(ctx, body)
-            OverlayTab.FILES -> renderFilesTab(ctx, body)
+            OverlayTab.FILES -> {
+                lastRenderedFilesSig = "${cachedExchanges.size}:${cachedExchanges.firstOrNull()?.id ?: 0L}:$cachedMatchedCount"
+                lastFilesRenderAtMs = SystemClock.elapsedRealtime()
+                renderFilesTab(ctx, body)
+            }
             OverlayTab.AUTO -> renderAutoTab(ctx, body)
             OverlayTab.SCAN -> renderScanTab(ctx, body)
         }
@@ -978,7 +1054,9 @@ class TagOverlayController(
                 }
                 saveTags()
                 recompileRules()
-                recomputeMatches()
+                scheduleRecomputeMatches {
+                    if (!detached) updateBadgeAndStats()
+                }
                 if (autoArmOnAdd) {
                     snapshotSeenExchanges()
                     firedThisRound = false
@@ -1013,8 +1091,8 @@ class TagOverlayController(
         // Compact Instant Match-Click Bar inside Tags tab
         body.addView(buildTagsMatchClickBar(ctx))
 
-        // Suggested tags from captured traffic
-        val suggestions = buildSuggestions()
+        // Suggested tags from captured traffic (computed asynchronously on worker)
+        val suggestions = cachedSuggestions
         if (suggestions.isNotEmpty()) {
             body.addView(monoText(ctx, "SUGGESTED FROM TRAFFIC", 8.5f, TEXT_MUTED, bold = true).apply {
                 letterSpacing = 0.14f
@@ -1040,7 +1118,9 @@ class TagOverlayController(
                         tags.add(0, TagRule("tag-${System.currentTimeMillis()}-$term", term.uppercase(Locale.ROOT).take(12), term, "contains", false, true))
                         saveTags()
                         recompileRules()
-                        recomputeMatches()
+                        scheduleRecomputeMatches {
+                            if (!detached) updateBadgeAndStats()
+                        }
                         updateBadgeAndStats()
                         renderActiveTab()
                     }
@@ -1107,7 +1187,9 @@ class TagOverlayController(
                             tags[idx] = tags[idx].copy(enabled = !tags[idx].enabled)
                             saveTags()
                             recompileRules()
-                            recomputeMatches()
+                            scheduleRecomputeMatches {
+                                if (!detached) updateBadgeAndStats()
+                            }
                             updateBadgeAndStats()
                             renderActiveTab()
                         }
@@ -1135,7 +1217,9 @@ class TagOverlayController(
                         if (activeTagId == tag.id) activeTagId = null
                         saveTags()
                         recompileRules()
-                        recomputeMatches()
+                        scheduleRecomputeMatches {
+                            if (!detached) updateBadgeAndStats()
+                        }
                         updateBadgeAndStats()
                         renderActiveTab()
                     }
@@ -1261,13 +1345,14 @@ class TagOverlayController(
         }
         addView(actRow)
 
-        val statsLine = "MATCH ${lastMatchMs?.let { "%.1f".format(it) } ?: "--"}  ·  CLK ${lastClickMs?.let { "%.1f".format(it) } ?: "--"}  ·  TOT ${lastLatencyMs?.let { "%.1f".format(it) } ?: "--"}ms  ·  HIT $clickHits"
-        addView(monoText(ctx, statsLine, 8f, TEXT_SOFT, bold = true).apply {
+        val statsView = monoText(ctx, formatMatchStatsLine(), 8f, TEXT_SOFT, bold = true).apply {
             gravity = Gravity.CENTER
             setPadding(dp(4), dp(4), dp(4), dp(4))
             background = roundBg(0x88000000.toInt(), 5, 0x30EF4444.toInt(), 1)
             layoutParams = topMargin(5)
-        })
+        }
+        liveMatchStatsView = statsView
+        addView(statsView)
 
         if (firedThisRound) {
             addView(darkBtn(ctx, "↺ UNLOCK 1×/R LOCK") {
@@ -1280,27 +1365,59 @@ class TagOverlayController(
             })
         }
 
-        lastStatusNote?.let { (ok, note) ->
-            addView(monoText(ctx, note, 8.5f, if (ok) TEXT_EMERALD else TEXT_AMBER).apply {
-                setPadding(dp(6), dp(4), dp(6), dp(4))
-                background = roundBg(if (ok) BG_EMERALD_SOFT else BG_AMBER_SOFT, 5, if (ok) BORDER_EMERALD else BORDER_AMBER, 1)
-                layoutParams = topMargin(5)
-            })
+        val noteView = monoText(ctx, "", 8.5f, TEXT_AMBER).apply {
+            setPadding(dp(6), dp(4), dp(6), dp(4))
+            layoutParams = topMargin(5)
+            visibility = View.GONE
         }
+        liveMatchNoteView = noteView
+        addView(noteView)
 
-        if (matchClickLog.isNotEmpty()) {
-            val logBox = LinearLayout(ctx).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(6), dp(4), dp(6), dp(4))
-                background = roundBg(0x88000000.toInt(), 5, 0x30EF4444.toInt(), 1)
-                layoutParams = topMargin(5)
+        val logBox = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(6), dp(4), dp(6), dp(4))
+            background = roundBg(0x88000000.toInt(), 5, 0x30EF4444.toInt(), 1)
+            layoutParams = topMargin(5)
+            visibility = View.GONE
+        }
+        liveMatchLogBox = logBox
+        addView(logBox)
+        updateLiveMatchViews()
+    }
+
+    private fun formatMatchStatsLine(): String =
+        "MATCH ${lastMatchMs?.let { "%.1f".format(it) } ?: "--"}  ·  CLK ${lastClickMs?.let { "%.1f".format(it) } ?: "--"}  ·  TOT ${lastLatencyMs?.let { "%.1f".format(it) } ?: "--"}ms  ·  HIT $clickHits"
+
+    private fun updateLiveMatchViews() {
+        val ctx = activityRef.get() ?: return
+        liveMatchStatsView?.text = formatMatchStatsLine()
+        val nv = liveMatchNoteView
+        if (nv != null) {
+            val notePair = lastStatusNote
+            if (notePair != null) {
+                val (ok, note) = notePair
+                nv.text = note
+                nv.setTextColor(if (ok) TEXT_EMERALD else TEXT_AMBER)
+                nv.background = roundBg(if (ok) BG_EMERALD_SOFT else BG_AMBER_SOFT, 5, if (ok) BORDER_EMERALD else BORDER_AMBER, 1)
+                nv.visibility = View.VISIBLE
+            } else {
+                nv.visibility = View.GONE
+            }
+        }
+        val lb = liveMatchLogBox
+        if (lb != null) {
+            if (matchClickLog.isEmpty()) {
+                lb.visibility = View.GONE
+            } else {
+                lb.visibility = View.VISIBLE
+                lb.removeAllViews()
                 matchClickLog.take(6).forEach { entry ->
                     val statusCol = when (entry.status) {
                         "CLICKED" -> TEXT_EMERALD
                         "NO_TARGET", "CD", "1x/R" -> TEXT_AMBER
                         else -> TEXT_SOFT
                     }
-                    addView(LinearLayout(ctx).apply {
+                    lb.addView(LinearLayout(ctx).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
                         addView(monoText(ctx, "${entry.time} ", 7.5f, TEXT_MUTED))
@@ -1314,7 +1431,6 @@ class TagOverlayController(
                     })
                 }
             }
-            addView(logBox)
         }
     }
 
@@ -1364,12 +1480,88 @@ class TagOverlayController(
         addView(tabRow)
 
         val activePanel = v5Panel ?: return@apply
-        val seqReport by lazy { TriggerTapEngine.buildPreCrashSequenceReport(cachedExchanges, seqLookbackMs) }
-        val mults by lazy { TriggerTapEngine.extractAllCrashMultipliers(cachedExchanges) }
+        val contentHost = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        v5ContentContainer = contentHost
+        addView(contentHost)
+        renderV5PanelContent(ctx, contentHost, activePanel)
+        ensureV5DataAsync(forceIfStale = true)
+    }
 
+    private fun currentV5CacheKey(): String {
+        val snap = cachedExchanges
+        return "${snap.size}:${snap.firstOrNull()?.id ?: 0L}:$lastStreamLenSum:$seqLookbackMs"
+    }
+
+    private fun ensureV5DataAsync(forceIfStale: Boolean) {
+        if (detached || worker.isShutdown) return
+        val panel = v5Panel ?: return
+        val key = currentV5CacheKey()
+        if (v5Loading || (!forceIfStale && key == v5CacheKey)) return
+        if (key == v5CacheKey && (panel == "find" || v5SeqReport != null)) return
+
+        val snap = cachedExchanges
+        val lb = seqLookbackMs
+        val prevDisc = v5DiscoveredTags
+        val prevSeq = v5SeqReport
+        val prevDeep = v5DeepCandidates
+        val prevMults = v5Multipliers
+        val gen = ++v5JobGen
+        v5Loading = true
+
+        val submitted = runCatching {
+            worker.execute {
+                val disc = if (panel == "find" || prevDisc.isEmpty()) {
+                    TriggerTapEngine.discoverLiveTags(snap)
+                } else prevDisc
+                val seq = if (panel == "seq" || panel == "deep" || panel == "hist" || prevSeq == null) {
+                    TriggerTapEngine.buildPreCrashSequenceReport(snap, lb)
+                } else prevSeq
+                val deep = if (panel == "deep") {
+                    TriggerTapEngine.runDeepMultiSourceScan(snap, seq)
+                } else prevDeep
+                val mults = if (panel == "dist" || panel == "ucmie") {
+                    TriggerTapEngine.extractAllCrashMultipliers(snap)
+                } else prevMults
+
+                mainHandler.post {
+                    if (detached || gen != v5JobGen) return@post
+                    v5Loading = false
+                    v5CacheKey = key
+                    v5DiscoveredTags = disc
+                    v5SeqReport = seq
+                    v5DeepCandidates = deep
+                    v5Multipliers = mults
+                    val ctx = activityRef.get() ?: return@post
+                    val host = v5ContentContainer ?: return@post
+                    val curPanel = v5Panel ?: return@post
+                    if (isOpen && activeTab == OverlayTab.TAGS) {
+                        renderV5PanelContent(ctx, host, curPanel)
+                    }
+                }
+            }
+        }
+        if (submitted.isFailure) v5Loading = false
+    }
+
+    private fun renderV5PanelContent(ctx: ProxyActivity, host: LinearLayout, activePanel: String) {
+        host.removeAllViews()
+        if (v5Loading && v5CacheKey.isEmpty() && cachedExchanges.isNotEmpty()) {
+            host.addView(monoText(ctx, "Analyzing recent traffic...", 8.5f, TEXT_MUTED).apply {
+                gravity = Gravity.CENTER
+                layoutParams = topMargin(8)
+            })
+            return
+        }
+        val seqReport = v5SeqReport ?: TriggerTapEngine.PreCrashSequenceReport(emptyList(), emptyList(), emptyList(), emptyMap())
+        val mults = v5Multipliers
+
+        with(host) {
         when (activePanel) {
             "find" -> {
-                val all = TriggerTapEngine.discoverLiveTags(cachedExchanges)
+                val all = v5DiscoveredTags
                 val visible = all.filter {
                     when (findFilter) {
                         "once" -> it.oncePerRound
@@ -1571,7 +1763,7 @@ class TagOverlayController(
             }
 
             "deep" -> {
-                val cands = TriggerTapEngine.runDeepMultiSourceScan(cachedExchanges, seqReport)
+                val cands = v5DeepCandidates
                 if (cands.isEmpty()) {
                     addView(monoText(ctx, "No multi-source tag candidates yet.", 8.5f, TEXT_MUTED).apply {
                         gravity = Gravity.CENTER
@@ -1874,6 +2066,7 @@ class TagOverlayController(
                 }
             }
         }
+        }
     }
 
     private fun snapshotSeenExchanges() {
@@ -1881,12 +2074,12 @@ class TagOverlayController(
         lastStreamLogLenById.clear()
         cachedExchanges.forEach {
             seenTriggerIds.add(it.id)
-            lastStreamLogLenById[it.id] = it.streamLog.length
+            if (it.streamLog.isNotEmpty()) lastStreamLogLenById[it.id] = it.streamLog.length
         }
     }
 
     private fun pushMatchClickLog(tag: String, status: String, detail: String, latencyMs: Double? = null) {
-        val now = java.text.SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(java.util.Date())
+        val now = synchronized(timeFmt) { timeFmt.format(java.util.Date()) }
         matchClickLog.add(0, MatchClickLogEntry(now, tag.take(20), status, detail.take(64), latencyMs))
         while (matchClickLog.size > 8) matchClickLog.removeAt(matchClickLog.size - 1)
     }
@@ -1907,7 +2100,9 @@ class TagOverlayController(
         }
         saveTags()
         recompileRules()
-        recomputeMatches()
+        scheduleRecomputeMatches {
+            if (!detached) updateBadgeAndStats()
+        }
         if (setAsTrigger) {
             clickerPrefs = clickerPrefs.copy(triggerTagId = chosenId)
             saveClicker()
@@ -1940,11 +2135,17 @@ class TagOverlayController(
             pushMatchClickLog("SCAN", "NO_MATCH", "No traffic")
             return
         }
-        for (ex in cachedExchanges) {
-            val hay = buildHaystack(ex)
+        val anyJson = rules.any { it.needsJson }
+        val slice = if (cachedExchanges.size > 120) cachedExchanges.take(120) else cachedExchanges
+        for (ex in slice) {
+            if (TriggerTapEngine.isBinaryExchange(ex)) continue
+            val hay = buildFastHaystack(ex)
             val low = hay.lowercase(Locale.ROOT)
+            val parsedJson = if (anyJson && (hay.contains('{') || hay.contains('['))) {
+                TriggerTapEngine.extractAllJsonObjects(hay, 3)
+            } else null
             val t0 = System.nanoTime()
-            val hit = rules.firstOrNull { testCompiled(it, hay, low) }
+            val hit = rules.firstOrNull { testCompiled(it, hay, low, parsedJson) }
             if (hit != null) {
                 val mMs = max(0.01, (System.nanoTime() - t0) / 1_000_000.0)
                 lastMatchMs = mMs
@@ -1959,7 +2160,7 @@ class TagOverlayController(
             }
         }
         lastStatusNote = false to "No captured exchange matched active tag(s)."
-        pushMatchClickLog("SCAN", "NO_MATCH", "Checked ${cachedExchanges.size} item(s)")
+        pushMatchClickLog("SCAN", "NO_MATCH", "Checked ${slice.size} item(s)")
     }
 
     // ==================== FILES TAB ====================
@@ -2875,8 +3076,11 @@ class TagOverlayController(
 
         val t0 = System.nanoTime()
         val lower = haystack.lowercase(Locale.ROOT)
+        val parsedJson = if (rules.any { it.needsJson } && (haystack.contains('{') || haystack.contains('['))) {
+            TriggerTapEngine.extractAllJsonObjects(haystack, 3)
+        } else null
         for (rule in rules) {
-            if (testCompiled(rule, haystack, lower)) {
+            if (testCompiled(rule, haystack, lower, parsedJson)) {
                 val mMs = max(0.01, (System.nanoTime() - t0) / 1_000_000.0)
                 lastMatchMs = mMs
                 if (!clickerPrefs.locked || clickerPrefs.target == null) {
@@ -2989,30 +3193,61 @@ class TagOverlayController(
     }
 
     // ==================== MATCHING & ROUND SCANNER ====================
-    private fun recomputeMatches() {
-        cachedExchangeTags.clear()
-        cachedTagCounts.clear()
-        tags.forEach { cachedTagCounts[it.id] = 0 }
-        var matchedFiles = 0
+    private fun scheduleRecomputeMatches(onDone: (() -> Unit)? = null) {
+        if (detached || worker.isShutdown) return
+        val snapshot = cachedExchanges.let { if (it.size > 150) it.take(150) else it }
         val rules = compiledRules
-        for (ex in cachedExchanges) {
-            val hay = buildHaystack(ex)
-            val lower = hay.lowercase(Locale.ROOT)
-            val list = ArrayList<TagRule>()
-            for (r in rules) {
-                if (testCompiled(r, hay, lower)) {
-                    val tr = tags.firstOrNull { it.id == r.id } ?: continue
-                    list.add(tr)
-                    cachedTagCounts[tr.id] = (cachedTagCounts[tr.id] ?: 0) + 1
+        val tagSnapshot = tags.toList()
+        val tagById = HashMap<String, TagRule>(tagSnapshot.size)
+        tagSnapshot.forEach { tagById[it.id] = it }
+        val anyJson = rules.any { it.needsJson }
+        val gen = ++matchJobGen
+
+        runCatching {
+            worker.execute {
+            val newExchangeTags = HashMap<Long, List<TagRule>>(snapshot.size)
+            val newTagCounts = HashMap<String, Int>(tagSnapshot.size)
+            tagSnapshot.forEach { newTagCounts[it.id] = 0 }
+            var matchedFiles = 0
+
+            for (ex in snapshot) {
+                if (gen != matchJobGen) return@execute
+                val hay = buildFastHaystack(ex)
+                val lower = hay.lowercase(Locale.ROOT)
+                val parsedJson = if (anyJson && !TriggerTapEngine.isBinaryExchange(ex) && (hay.contains('{') || hay.contains('['))) {
+                    TriggerTapEngine.extractAllJsonObjects(hay, 3)
+                } else null
+                val list = ArrayList<TagRule>()
+                for (r in rules) {
+                    if (testCompiled(r, hay, lower, parsedJson)) {
+                        val tr = tagById[r.id] ?: continue
+                        list.add(tr)
+                        newTagCounts[tr.id] = (newTagCounts[tr.id] ?: 0) + 1
+                    }
                 }
+                newExchangeTags[ex.id] = list
+                if (list.isNotEmpty()) matchedFiles++
             }
-            cachedExchangeTags[ex.id] = list
-            if (list.isNotEmpty()) matchedFiles++
+            val newSuggestions = buildSuggestions(snapshot, tagSnapshot)
+
+            mainHandler.post {
+                if (detached || gen != matchJobGen) return@post
+                cachedExchangeTags = newExchangeTags
+                cachedTagCounts = newTagCounts
+                cachedMatchedCount = matchedFiles
+                cachedSuggestions = newSuggestions
+                onDone?.invoke()
+            }
         }
-        cachedMatchedCount = matchedFiles
+        }
     }
 
-    private fun testCompiled(rule: CompiledRule, hay: String, lowerHay: String): Boolean {
+    private fun testCompiled(
+        rule: CompiledRule,
+        hay: String,
+        lowerHay: String,
+        preParsedJson: List<com.google.gson.JsonElement>? = null,
+    ): Boolean {
         return TriggerTapEngine.matchesRule(
             pattern = rule.pattern,
             mode = rule.mode,
@@ -3020,19 +3255,22 @@ class TagOverlayController(
             rawText = hay,
             lowerText = lowerHay,
             compiledRegex = rule.regex,
+            preParsedJson = preParsedJson,
         )
     }
 
-    private fun buildHaystack(ex: ProxyExchange): String {
-        val bodySample = TriggerTapEngine.bodyTextOf(ex, 8192)
-        val extras = if (bodySample.isNotEmpty()) TriggerTapEngine.decodeExtras(bodySample) else ""
-        return "${ex.method} ${ex.target}\n${ex.responseMime}\n${ex.status}\n${ex.request}\n${ex.responseHeaders}\n$bodySample$extras"
+    private fun buildFastHaystack(ex: ProxyExchange): String {
+        if (TriggerTapEngine.isBinaryExchange(ex)) {
+            return "${ex.method} ${ex.target}\n${ex.responseMime}\n${ex.status}\n${ex.responseHeaders}"
+        }
+        val bodySample = TriggerTapEngine.bodyTextOf(ex, 4096)
+        return "${ex.method} ${ex.target}\n${ex.responseMime}\n${ex.status}\n${ex.request.take(1024)}\n${ex.responseHeaders.take(1024)}\n$bodySample"
     }
 
-    private fun buildSuggestions(): List<String> {
-        val existing = tags.map { it.pattern.lowercase(Locale.ROOT) }.toSet()
+    private fun buildSuggestions(snapshot: List<ProxyExchange>, tagSnapshot: List<TagRule>): List<String> {
+        val existing = tagSnapshot.map { it.pattern.lowercase(Locale.ROOT) }.toSet()
         val freq = HashMap<String, Int>()
-        cachedExchanges.take(80).forEach { ex ->
+        snapshot.take(50).forEach { ex ->
             pathOf(ex).split(Regex("[/?&=._-]+")).forEach { seg ->
                 if (seg.length in 3..18 && seg[0].isLetter()) {
                     val low = seg.lowercase(Locale.ROOT)
@@ -3172,7 +3410,9 @@ class TagOverlayController(
         saveTags()
         saveClicker()
         recompileRules()
-        recomputeMatches()
+        scheduleRecomputeMatches {
+            if (!detached) updateBadgeAndStats()
+        }
         if (cand.verified || autoArmOnAdd) {
             snapshotSeenExchanges()
             firedThisRound = false
