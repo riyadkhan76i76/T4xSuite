@@ -38,7 +38,44 @@ import {
   type RoundSnapshot,
 } from '../lib/roundTagFinder';
 
-type MatchMode = 'contains' | 'exact' | 'regex';
+import {
+  analyzeCrashFileBytes,
+  buildPayloadMatchContext,
+  compileTagEntry,
+  isPostCrashTagPattern,
+  parseTagList,
+  prettyJsonIfPossible,
+  sanitizeTargetLabel,
+  testCompiledTagEntry,
+  tryDecodeStringExtras,
+  type CompiledTagEntry,
+  type TagMatchMode,
+} from '../lib/triggerTapEngine';
+import {
+  NET_CAT_LIST,
+  buildPreCrashSequenceReport,
+  computeCrashRangeDistribution,
+  computeHistoricalTagPredictions,
+  discoverLiveTags,
+  evaluateUcmieSnapshot,
+  extractAllCrashMultipliers,
+  runDeepMultiSourceScan,
+  suggestTagsForContent,
+  type NetAssetCategory,
+} from '../lib/triggerTapAnalytics';
+
+type MatchMode = TagMatchMode;
+type V5PanelTab = 'find' | 'seq' | 'deep' | 'dist' | 'hist' | 'ucmie';
+type FindFilter = 'all' | 'once' | 'json' | 'wsapi';
+
+interface MatchClickLogEntry {
+  id: string;
+  time: string;
+  tag: string;
+  status: 'CLICKED' | 'CD' | '1x/R' | 'NO_TARGET' | 'BLOCKED' | 'NO_MATCH';
+  detail: string;
+  latencyMs: number | null;
+}
 type OverlayTab = 'tags' | 'files' | 'auto' | 'analyzer';
 type FileFilter = 'all' | 'tagged' | '2xx' | 'err';
 type CandidateFilter = 'verified' | 'all' | 'once' | 'precrash' | 'files';
@@ -74,15 +111,7 @@ interface FastClickResult {
   reason?: string;
 }
 
-interface CompiledRule {
-  id: string;
-  label: string;
-  pattern: string;
-  mode: MatchMode;
-  caseSensitive: boolean;
-  lowerPattern: string;
-  regex: RegExp | null;
-}
+type CompiledRule = CompiledTagEntry;
 
 interface TagRule {
   id: string;
@@ -101,10 +130,14 @@ interface FileAnalysis {
   printableRatio: number;
   lineCount: number;
   isJson: boolean;
+  detectedFormat: string;
   jsonKeys: string[];
   hashLikeCount: number;
+  multCount: number;
+  multipliers: string[];
   numberSamples: string[];
   keywordCounts: Array<{ label: string; count: number }>;
+  verdict: string;
   sha256: string | null;
   preview: string;
   truncated: boolean;
@@ -207,18 +240,6 @@ function getElementLabel(el: Element): string {
   return raw.slice(0, 26);
 }
 
-function testCompiledRule(rule: CompiledRule, haystack: string, lowerHaystack: string): boolean {
-  if (rule.mode === 'regex') {
-    return rule.regex ? rule.regex.test(haystack) : false;
-  }
-  const src = rule.caseSensitive ? haystack : lowerHaystack;
-  const tgt = rule.caseSensitive ? rule.pattern : rule.lowerPattern;
-  if (rule.mode === 'exact') {
-    return src.split(/[\s,;"'{}[\]():=/]+/).some((tok) => tok === tgt);
-  }
-  return src.includes(tgt);
-}
-
 function scanPageButtons(): ButtonOption[] {
   const nodes = Array.from(document.querySelectorAll('button, [role="button"], input[type="submit"], input[type="button"]'));
   const results: ButtonOption[] = [];
@@ -230,7 +251,8 @@ function scanPageButtons(): ButtonOption[] {
     const selector = buildCssSelector(node);
     if (!selector || seen.has(selector)) continue;
     seen.add(selector);
-    const label = getElementLabel(node);
+    const rawLabel = getElementLabel(node);
+    const label = sanitizeTargetLabel(rawLabel) || rawLabel;
     const disabled = node instanceof HTMLButtonElement || node instanceof HTMLInputElement ? node.disabled : node.getAttribute('aria-disabled') === 'true';
     results.push({
       selector,
@@ -339,7 +361,7 @@ function loadSavedTags(): TagRule[] {
         typeof item.id === 'string' &&
         typeof item.label === 'string' &&
         typeof item.pattern === 'string' &&
-        (item.mode === 'contains' || item.mode === 'exact' || item.mode === 'regex'),
+        (item.mode === 'contains' || item.mode === 'exact' || item.mode === 'regex' || item.mode === 'json'),
     );
   } catch {
     return DEFAULT_TAGS;
@@ -349,27 +371,11 @@ function loadSavedTags(): TagRule[] {
 function buildExchangeHaystack(ex: TrafficExchange): string {
   const reqHeaders = ex.requestHeaders.map((h) => `${h.name}: ${h.value}`).join('\n');
   const respHeaders = ex.responseHeaders.map((h) => `${h.name}: ${h.value}`).join('\n');
-  return `${ex.method} ${ex.url}\n${ex.mimeType}\n${ex.status}\n${reqHeaders}\n${ex.requestBody}\n${respHeaders}\n${ex.responseBody}`;
-}
-
-function testTagRule(rule: TagRule, haystack: string): boolean {
-  if (!rule.enabled || !rule.pattern.trim()) return false;
-  if (rule.mode === 'regex') {
-    try {
-      const rx = new RegExp(rule.pattern, rule.caseSensitive ? '' : 'i');
-      return rx.test(haystack);
-    } catch {
-      return false;
-    }
-  }
-  const source = rule.caseSensitive ? haystack : haystack.toLowerCase();
-  const target = rule.caseSensitive ? rule.pattern : rule.pattern.toLowerCase();
-  if (rule.mode === 'exact') {
-    return source
-      .split(/[\s,;"'{}[\]():=/]+/)
-      .some((token) => token === target);
-  }
-  return source.includes(target);
+  const decodedReq = ex.requestBody ? tryDecodeStringExtras(ex.requestBody).text : '';
+  const decodedResp = ex.responseBody ? tryDecodeStringExtras(ex.responseBody).text : '';
+  const reqPart = decodedReq && decodedReq !== ex.requestBody ? `${ex.requestBody}\n${decodedReq}` : ex.requestBody;
+  const respPart = decodedResp && decodedResp !== ex.responseBody ? `${ex.responseBody}\n${decodedResp}` : ex.responseBody;
+  return `${ex.method} ${ex.url}\n${ex.mimeType}\n${ex.status}\n${reqHeaders}\n${reqPart}\n${respHeaders}\n${respPart}`;
 }
 
 function isInvalidRegex(pattern: string, mode: MatchMode): boolean {
@@ -391,15 +397,7 @@ function formatBytes(bytes: number): string {
 async function analyzeLocalFile(file: File): Promise<FileAnalysis> {
   const buffer = await file.arrayBuffer();
   const bytes = new Uint8Array(buffer);
-  const sampleLen = Math.min(bytes.length, 262_144);
-  let printable = 0;
-  for (let i = 0; i < sampleLen; i++) {
-    const b = bytes[i];
-    if (b === 9 || b === 10 || b === 13 || (b >= 32 && b <= 126) || b >= 128) {
-      printable++;
-    }
-  }
-  const printableRatio = sampleLen === 0 ? 100 : Math.round((printable / sampleLen) * 1000) / 10;
+  const report = analyzeCrashFileBytes(file.name, file.size, bytes);
 
   let sha256: string | null = null;
   if (typeof crypto !== 'undefined' && crypto.subtle && bytes.length <= MAX_ANALYZE_BYTES) {
@@ -414,59 +412,32 @@ async function analyzeLocalFile(file: File): Promise<FileAnalysis> {
     }
   }
 
-  const textSlice = bytes.subarray(0, Math.min(bytes.length, 512_000));
-  const decoder = new TextDecoder('utf-8', { fatal: false });
-  const text = decoder.decode(textSlice);
-  const lineCount = text ? text.split(/\r?\n/).length : 0;
-
-  let isJson = false;
-  let jsonKeys: string[] = [];
-  if (bytes.length <= 2 * 1024 * 1024) {
-    try {
-      const fullText = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
-      const parsed = JSON.parse(fullText);
-      isJson = true;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        jsonKeys = Object.keys(parsed).slice(0, 14);
-      } else if (Array.isArray(parsed)) {
-        jsonKeys = [`Array(${parsed.length})`];
-      }
-    } catch {
-      isJson = false;
-    }
-  }
-
-  const hashMatches = text.match(/\b[a-f0-9]{32,64}\b/gi) || [];
-  const decimalMatches = Array.from(new Set(text.match(/\b\d+\.\d{1,4}\b/g) || [])).slice(0, 12);
-
-  const keywordGroups: Array<[string, RegExp]> = [
-    ['HTTP / URLs', /https?:\/\//gi],
-    ['JSON Keys', /"[a-zA-Z0-9_-]+"\s*:/g],
-    ['Tokens / Auth', /\b(token|bearer|auth|session|cookie|jwt)\b/gi],
-    ['Errors / Status', /\b(error|failed|denied|timeout|exception)\b/gi],
-  ];
-  const keywordCounts = keywordGroups.map(([label, rx]) => ({
-    label,
-    count: (text.match(rx) || []).length,
-  }));
-
-  const cleanPreview = text.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '.');
-  const truncated = bytes.length > textSlice.length || cleanPreview.length > MAX_PREVIEW_CHARS;
-
   return {
-    name: file.name,
-    sizeBytes: file.size,
+    name: report.fileName,
+    sizeBytes: report.fileSize,
     mimeType: file.type || 'application/octet-stream',
-    printableRatio,
-    lineCount,
-    isJson,
-    jsonKeys,
-    hashLikeCount: new Set(hashMatches).size,
-    numberSamples: decimalMatches,
-    keywordCounts,
+    printableRatio: report.percent,
+    lineCount: report.lineCount,
+    isJson: report.likelyJson,
+    detectedFormat: report.detectedFormat,
+    jsonKeys: report.jsonKeys,
+    hashLikeCount: report.hashCount,
+    multCount: report.multCount,
+    multipliers: report.multipliers,
+    numberSamples: report.numberSamples,
+    keywordCounts: [
+      { label: 'Crash Terms', count: report.crashTerms.length },
+      { label: 'JSON Terms', count: report.jsonTerms.length },
+      { label: 'Cert / X.509', count: report.certTerms.length },
+      { label: 'Multipliers (x)', count: report.multCount },
+      { label: 'HTTP / URLs', count: report.httpUrlCount },
+      { label: 'Tokens / Auth', count: report.authTokenCount },
+      { label: 'Errors / Status', count: report.errorTermCount },
+    ],
+    verdict: report.verdict,
     sha256,
-    preview: cleanPreview.slice(0, MAX_PREVIEW_CHARS),
-    truncated,
+    preview: report.preview.slice(0, MAX_PREVIEW_CHARS),
+    truncated: report.truncated || report.preview.length > MAX_PREVIEW_CHARS,
   };
 }
 
@@ -542,6 +513,27 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
   const [lastTriggeredTag, setLastTriggeredTag] = useState<string | null>(null);
   const [clickFlash, setClickFlash] = useState(false);
   const [clickStatusNote, setClickStatusNote] = useState<{ kind: 'ok' | 'warn'; text: string } | null>(null);
+
+  // TriggerTap v5.0 passive local analytics & Match-Click state
+  const [autoArmOnAdd, setAutoArmOnAdd] = useState(true);
+  const [matchClickLog, setMatchClickLog] = useState<MatchClickLogEntry[]>([]);
+  const [findFilter, setFindFilter] = useState<FindFilter>('all');
+  const [v5Panel, setV5Panel] = useState<V5PanelTab | null>('find');
+  const [seqLookbackMs, setSeqLookbackMs] = useState<500 | 1500 | 3500 | 10000>(3500);
+  const [seqCatFilter, setSeqCatFilter] = useState<Record<NetAssetCategory, boolean>>({
+    WS: true,
+    FETCH_XHR: true,
+    JS: true,
+    CSS: true,
+    DOC: true,
+    WASM: true,
+    FONT: true,
+    MEDIA: true,
+  });
+  const [histMinSamples, setHistMinSamples] = useState(1);
+  const [histMinConf, setHistMinConf] = useState(10);
+  const [contentAnalyzeInput, setContentAnalyzeInput] = useState('');
+  const [ucmieDisabled, setUcmieDisabled] = useState<Set<number>>(() => new Set());
 
   // Hot-path refs (zero React overhead during match + click)
   const lockedElRef = useRef<HTMLElement | null>(null);
@@ -631,31 +623,40 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
     triggerTagIdRef.current = triggerTagId;
   }, [armed, cooldownMs, lockedTarget, roundOnce, targetLocked, triggerTagId]);
 
-  // Pre-compile enabled tag rules for sub-millisecond matching
-  useEffect(() => {
+  // Synchronous rule compiler so freshly added/toggled tags match in 0ms (no useEffect lag)
+  const syncCompiledRules = useCallback((list: TagRule[]) => {
     const compiled: CompiledRule[] = [];
-    for (const t of tags) {
+    for (const t of list) {
       if (!t.enabled || !t.pattern.trim()) continue;
-      let regex: RegExp | null = null;
-      if (t.mode === 'regex') {
-        try {
-          regex = new RegExp(t.pattern, t.caseSensitive ? '' : 'i');
-        } catch {
-          regex = null;
-        }
-      }
-      compiled.push({
-        id: t.id,
-        label: t.label,
-        pattern: t.pattern,
-        mode: t.mode,
-        caseSensitive: t.caseSensitive,
-        lowerPattern: t.pattern.toLowerCase(),
-        regex,
-      });
+      compiled.push(compileTagEntry(t.id, t.label, t.pattern, t.mode, t.caseSensitive));
     }
     compiledRulesRef.current = compiled;
-  }, [tags]);
+    return compiled;
+  }, []);
+
+  const pushMatchClickLog = useCallback(
+    (tag: string, status: MatchClickLogEntry['status'], detail: string, latencyMs: number | null = null) => {
+      const d = new Date();
+      const time = `${d.toTimeString().slice(0, 8)}.${String(d.getMilliseconds()).padStart(3, '0')}`;
+      setMatchClickLog((prev) => [
+        {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          time,
+          tag: tag.slice(0, 22),
+          status,
+          detail: detail.slice(0, 64),
+          latencyMs,
+        },
+        ...prev,
+      ].slice(0, 8));
+    },
+    [],
+  );
+
+  // Pre-compile enabled tag rules using TriggerTap engine (JSON, KV, JSONPath, Regex, Exact, Contains)
+  useEffect(() => {
+    syncCompiledRules(tags);
+  }, [syncCompiledRules, tags]);
 
   // Resolve cached DOM element whenever lockedTarget changes
   useEffect(() => {
@@ -726,12 +727,14 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
       const resolved = resolveClickableElement();
       if (!resolved) {
         setClickStatusNote({ kind: 'warn', text: 'Target button not visible on current screen. Re-pick or switch tab.' });
+        pushMatchClickLog(matchedLabel, 'NO_TARGET', 'Target button not visible');
         return false;
       }
       const result = dispatchFastClick(resolved.el, resolved.x, resolved.y);
       const totalMs = Math.max(0.01, Math.round((performance.now() - t0) * 100) / 100);
       if (!result.ok) {
         setClickStatusNote({ kind: 'warn', text: result.reason || 'Unable to click target.' });
+        pushMatchClickLog(matchedLabel, 'BLOCKED', result.reason || 'Click blocked', totalMs);
         return false;
       }
       lastClickAtRef.current = performance.now();
@@ -740,24 +743,23 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
       setLastLatencyMs(totalMs);
       setLastTriggeredTag(matchedLabel);
       setClickHits((n) => n + 1);
+      const btnLabel = getElementLabel(resolved.el);
       setClickStatusNote({
         kind: 'ok',
-        text: `Clicked "${getElementLabel(resolved.el)}" in ${totalMs.toFixed(2)} ms`,
+        text: `Clicked "${btnLabel}" in ${totalMs.toFixed(2)} ms`,
       });
+      pushMatchClickLog(matchedLabel, 'CLICKED', `→ ${btnLabel}`, totalMs);
       setClickFlash(true);
       setTimeout(() => setClickFlash(false), 450);
       return true;
     },
-    [resolveClickableElement],
+    [pushMatchClickLog, resolveClickableElement],
   );
 
   // Unified sub-millisecond rule matcher + synchronous click trigger
   const matchAndFire = useCallback(
-    (text: string): boolean => {
-      if (!armedRef.current || !targetLockedRef.current || !lockedTargetRef.current) return false;
-      if (roundOnceRef.current && firedThisRoundRef.current) return false;
-      const nowPerf = performance.now();
-      if (nowPerf - lastClickAtRef.current < cooldownMsRef.current) return false;
+    (text: string, allowBypassLocks = false): boolean => {
+      if (!allowBypassLocks && !armedRef.current) return false;
 
       const rules = triggerTagIdRef.current
         ? compiledRulesRef.current.filter((r) => r.id === triggerTagIdRef.current)
@@ -765,12 +767,28 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
       if (rules.length === 0) return false;
 
       const tStart = performance.now();
-      const lowerText = text.toLowerCase();
+      const ctx = buildPayloadMatchContext(text);
       for (const rule of rules) {
-        if (testCompiledRule(rule, text, lowerText)) {
+        if (testCompiledTagEntry(rule, ctx)) {
           const matchMs = performance.now() - tStart;
+          if (!targetLockedRef.current || !lockedTargetRef.current) {
+            setLastMatchMs(Math.max(0.01, Math.round(matchMs * 100) / 100));
+            setLastTriggeredTag(rule.label);
+            setClickStatusNote({ kind: 'warn', text: `Tag "${rule.label}" matched! Lock a target button to auto-click.` });
+            pushMatchClickLog(rule.label, 'NO_TARGET', 'Matched, lock target to click', Math.max(0.01, Math.round(matchMs * 100) / 100));
+            return false;
+          }
+          if (!allowBypassLocks && roundOnceRef.current && firedThisRoundRef.current) {
+            pushMatchClickLog(rule.label, '1x/R', 'Blocked by 1×/R lock');
+            return false;
+          }
+          const nowPerf = performance.now();
+          if (!allowBypassLocks && nowPerf - lastClickAtRef.current < cooldownMsRef.current) {
+            pushMatchClickLog(rule.label, 'CD', `Cooldown ${cooldownMsRef.current}ms`);
+            return false;
+          }
           const ok = fireLockedClick(rule.label, tStart, matchMs);
-          if (ok && roundOnceRef.current) {
+          if (ok && !allowBypassLocks && roundOnceRef.current) {
             firedThisRoundRef.current = true;
             setRoundLockedFired(true);
           }
@@ -779,7 +797,7 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
       }
       return false;
     },
-    [fireLockedClick],
+    [fireLockedClick, pushMatchClickLog],
   );
 
   // Watch incoming exchanges for Round Recording, auto crash-reset, and <1ms Auto-Click Trigger
@@ -817,8 +835,8 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
       }
     }
 
-    // Fast-path <1ms match + click when armed & locked
-    if (!armedRef.current || !targetLockedRef.current || !lockedTargetRef.current) return;
+    // Fast-path <1ms match + click when armed (even warns & logs if target not locked yet)
+    if (!armedRef.current) return;
     for (const ex of fresh) {
       if (matchAndFire(buildExchangeHaystack(ex))) {
         return;
@@ -968,9 +986,12 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
 
     for (const ex of exchanges) {
       const hay = buildExchangeHaystack(ex);
+      const ctx = buildPayloadMatchContext(hay);
       const matched: TagRule[] = [];
       for (const tag of tags) {
-        if (testTagRule(tag, hay)) {
+        if (!tag.enabled || !tag.pattern.trim()) continue;
+        const compiled = compileTagEntry(tag.id, tag.label, tag.pattern, tag.mode, tag.caseSensitive);
+        if (testCompiledTagEntry(compiled, ctx)) {
           matched.push(tag);
           tagCountMap.set(tag.id, (tagCountMap.get(tag.id) || 0) + 1);
         }
@@ -1040,23 +1061,232 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
       .catch(() => undefined);
   }, []);
 
+  const detectTagMode = (pattern: string, requestedMode: MatchMode): MatchMode => {
+    if (requestedMode !== 'contains') return requestedMode;
+    const trimmed = pattern.trim();
+    if (
+      trimmed.startsWith('{') ||
+      trimmed.startsWith('$.') ||
+      trimmed.startsWith('$..') ||
+      /^"[^"]+"\s*:/.test(trimmed) ||
+      /^[a-zA-Z_][a-zA-Z0-9_.-]*\s*(?:==|!=|>=|<=|>|<|=)\s*.+/.test(trimmed)
+    ) {
+      return 'json';
+    }
+    return 'contains';
+  };
+
   const handleAddTag = () => {
-    const pattern = newPattern.trim();
-    if (!pattern || isInvalidRegex(pattern, newMode)) return;
-    const label = newLabel.trim() || pattern.slice(0, 14);
-    const created: TagRule = {
-      id: `tag-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      label,
-      pattern,
-      mode: newMode,
-      caseSensitive: newCaseSensitive,
-      enabled: true,
-      color: '#ef4444',
-    };
-    setTags((prev) => [created, ...prev]);
+    const raw = newPattern.trim();
+    if (!raw || isInvalidRegex(raw, newMode)) return;
+    // Support TriggerTap quote/brace/bracket-safe multi-tag lists (e.g. {"state":3}, "event":"crash")
+    const parts = newMode === 'regex' ? [raw] : parseTagList(raw);
+    const items = parts.length > 0 ? parts : [raw];
+    const createdList: TagRule[] = items.map((item, idx) => {
+      const mode = detectTagMode(item, newMode);
+      const label =
+        items.length === 1 && newLabel.trim()
+          ? newLabel.trim()
+          : item.replace(/^["'{]+|["'}]+$/g, '').slice(0, 16) || `Tag ${idx + 1}`;
+      return {
+        id: `tag-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+        label,
+        pattern: item,
+        mode,
+        caseSensitive: newCaseSensitive,
+        enabled: true,
+        color: '#ef4444',
+      };
+    });
+    const nextTags = [...createdList, ...tags];
+    setTags(nextTags);
+    syncCompiledRules(nextTags);
     setNewLabel('');
     setNewPattern('');
+
+    if (autoArmOnAdd) {
+      seenTriggerIdsRef.current = new Set(exchanges.map((e) => e.id));
+      firedThisRoundRef.current = false;
+      setRoundLockedFired(false);
+      lastClickAtRef.current = 0;
+      const targetRule = createdList[0];
+      if (targetRule && !triggerTagId) {
+        triggerTagIdRef.current = '';
+      }
+      armedRef.current = true;
+      setArmed(true);
+      const joined = createdList.map((t) => t.pattern).join(', ');
+      if (!targetLockedRef.current || !lockedTargetRef.current) {
+        setClickStatusNote({
+          kind: 'warn',
+          text: `Added ${createdList.length} tag(s) & Armed. Lock a target button so click fires on match.`,
+        });
+      } else if (isPostCrashTagPattern(joined)) {
+        setClickStatusNote({
+          kind: 'warn',
+          text: 'Warning: Post-Crash tag detected! Server closes round before sending this tag.',
+        });
+      } else {
+        setClickStatusNote({
+          kind: 'ok',
+          text: `Added & Armed (${createdList.length}) — instant click ready on match.`,
+        });
+      }
+    }
   };
+
+  // TriggerTap v5.0 local passive analytics memos
+  const liveDiscoveredTags = useMemo(() => discoverLiveTags(exchanges), [exchanges]);
+
+  const filteredLiveTags = useMemo(() => {
+    return liveDiscoveredTags.filter((t) => {
+      if (findFilter === 'once') return t.oncePerRound;
+      if (findFilter === 'json') return t.mode === 'json' || t.cat === 'FULL-WS' || t.cat === 'JSON-SMS' || t.cat === 'STATE' || t.cat === 'FLAG';
+      if (findFilter === 'wsapi') return t.cat === 'FULL-WS' || t.cat === 'JSON-SMS' || t.cat === 'API-SIG' || t.cat === 'EVENT';
+      return true;
+    });
+  }, [findFilter, liveDiscoveredTags]);
+
+  const seqReport = useMemo(
+    () => buildPreCrashSequenceReport(exchanges, seqLookbackMs),
+    [exchanges, seqLookbackMs],
+  );
+
+  const crashMults = useMemo(() => extractAllCrashMultipliers(exchanges), [exchanges]);
+
+  const distStats = useMemo(() => computeCrashRangeDistribution(crashMults), [crashMults]);
+
+  const deepCandidates = useMemo(
+    () => runDeepMultiSourceScan(exchanges, seqReport),
+    [exchanges, seqReport],
+  );
+
+  const histPredictions = useMemo(
+    () => computeHistoricalTagPredictions(seqReport, Math.max(1, histMinSamples), Math.max(0, Math.min(100, histMinConf))),
+    [histMinConf, histMinSamples, seqReport],
+  );
+
+  const contentSuggestions = useMemo(
+    () => suggestTagsForContent(contentAnalyzeInput, tags.map((t) => t.pattern)),
+    [contentAnalyzeInput, tags],
+  );
+
+  const ucmieSnap = useMemo(
+    () => evaluateUcmieSnapshot(exchanges, crashMults, ucmieDisabled),
+    [crashMults, exchanges, ucmieDisabled],
+  );
+
+  const applyPatternRule = useCallback(
+    (pattern: string, mode: MatchMode = 'contains', setAsTrigger = false) => {
+      const clean = pattern.trim();
+      if (!clean) return;
+      const effectiveMode = detectTagMode(clean, mode);
+      const existing = tags.find((t) => t.pattern.toLowerCase() === clean.toLowerCase());
+      let chosenId = existing?.id || '';
+      let nextTags = tags;
+      if (existing) {
+        if (!existing.enabled || existing.mode !== effectiveMode) {
+          nextTags = tags.map((t) => (t.id === existing.id ? { ...t, enabled: true, mode: effectiveMode } : t));
+          setTags(nextTags);
+        }
+      } else {
+        const created: TagRule = {
+          id: `tag-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          label: clean.replace(/^["'{]+|["'}]+$/g, '').slice(0, 16) || 'Tag',
+          pattern: clean,
+          mode: effectiveMode,
+          caseSensitive: false,
+          enabled: true,
+          color: '#ef4444',
+        };
+        chosenId = created.id;
+        nextTags = [created, ...tags];
+        setTags(nextTags);
+      }
+      // Sync immediately with zero useEffect delay
+      syncCompiledRules(nextTags);
+      if (setAsTrigger && chosenId) {
+        triggerTagIdRef.current = chosenId;
+        setTriggerTagId(chosenId);
+      }
+      if (setAsTrigger && autoArmOnAdd) {
+        seenTriggerIdsRef.current = new Set(exchanges.map((e) => e.id));
+        firedThisRoundRef.current = false;
+        setRoundLockedFired(false);
+        lastClickAtRef.current = 0;
+        armedRef.current = true;
+        setArmed(true);
+        if (!targetLockedRef.current || !lockedTargetRef.current) {
+          setClickStatusNote({
+            kind: 'warn',
+            text: `Tag "${clean.slice(0, 20)}" active & armed. Lock a button to fire click on match.`,
+          });
+        } else {
+          setClickStatusNote({
+            kind: 'ok',
+            text: `Active & Armed "${clean.slice(0, 20)}" — click fires immediately on match.`,
+          });
+        }
+      }
+    },
+    [autoArmOnAdd, exchanges, syncCompiledRules, tags],
+  );
+
+  const handleMatchNow = useCallback(() => {
+    const compiled = syncCompiledRules(tags);
+    if (compiled.length === 0) {
+      setClickStatusNote({ kind: 'warn', text: 'Add and enable at least one Tag rule first.' });
+      return;
+    }
+    if (exchanges.length === 0) {
+      setClickStatusNote({ kind: 'warn', text: 'No captured traffic yet. Run Match Test or capture traffic first.' });
+      pushMatchClickLog('SCAN', 'NO_MATCH', 'No captured traffic');
+      return;
+    }
+    for (const ex of exchanges) {
+      const hay = buildExchangeHaystack(ex);
+      const t0 = performance.now();
+      const ctx = buildPayloadMatchContext(hay);
+      const rules = triggerTagIdRef.current
+        ? compiled.filter((r) => r.id === triggerTagIdRef.current)
+        : compiled;
+      const hit = rules.find((r) => testCompiledTagEntry(r, ctx));
+      if (hit) {
+        const matchMs = performance.now() - t0;
+        if (!targetLockedRef.current || !lockedTargetRef.current) {
+          setLastMatchMs(Math.max(0.01, Math.round(matchMs * 100) / 100));
+          setLastTriggeredTag(hit.label);
+          setClickStatusNote({ kind: 'warn', text: `Matched "${hit.label}" in ${ex.path} — lock a target button to click.` });
+          pushMatchClickLog(hit.label, 'NO_TARGET', `Matched ${ex.path}`, Math.max(0.01, Math.round(matchMs * 100) / 100));
+          return;
+        }
+        fireLockedClick(hit.label, t0, matchMs);
+        return;
+      }
+    }
+    setClickStatusNote({ kind: 'warn', text: 'No current captured exchange matched active tag(s).' });
+    pushMatchClickLog('SCAN', 'NO_MATCH', `Checked ${exchanges.length} item(s)`);
+  }, [exchanges, fireLockedClick, pushMatchClickLog, syncCompiledRules, tags]);
+
+  const toggleSeqCat = useCallback((cat: NetAssetCategory) => {
+    setSeqCatFilter((prev) => ({ ...prev, [cat]: !prev[cat] }));
+  }, []);
+
+  const toggleUcmieModule = useCallback((id: number) => {
+    setUcmieDisabled((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const handleLoadLastExchangePayload = useCallback(() => {
+    const latest = exchanges[0];
+    if (!latest) return;
+    const raw = latest.responseBody?.trim() || latest.requestBody?.trim() || `${latest.method} ${latest.path}`;
+    setContentAnalyzeInput(prettyJsonIfPossible(raw.slice(0, 4000)));
+  }, [exchanges]);
 
   const handlePickFile = async (file: File | undefined) => {
     if (!file) return;
@@ -1238,8 +1468,19 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
         seenTriggerIdsRef.current = new Set(exchanges.map((e) => e.id));
         firedThisRoundRef.current = false;
         setRoundLockedFired(false);
+        const activePatterns = (triggerTagId
+          ? tags.filter((t) => t.id === triggerTagId && t.enabled)
+          : tags.filter((t) => t.enabled)
+        )
+          .map((t) => t.pattern)
+          .join(', ');
         if (!targetLockedRef.current || !lockedTargetRef.current) {
           setClickStatusNote({ kind: 'warn', text: 'Armed ON, but no button is locked yet! Pick or select a target button.' });
+        } else if (isPostCrashTagPattern(activePatterns)) {
+          setClickStatusNote({
+            kind: 'warn',
+            text: 'Warning: Post-Crash tag detected! Server closes round before sending this tag.',
+          });
         } else {
           setClickStatusNote({ kind: 'ok', text: `Armed ON — listening for ${triggerTagId ? 'selected tag' : 'any enabled tag'}.` });
         }
@@ -1354,10 +1595,7 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
   };
 
   const handleSimulateMatchTest = () => {
-    if (!lockedTargetRef.current || !targetLockedRef.current) {
-      setClickStatusNote({ kind: 'warn', text: 'Lock a target button first before running Match Test.' });
-      return;
-    }
+    syncCompiledRules(tags);
     const chosenRule = triggerTagId
       ? tags.find((t) => t.id === triggerTagId && t.enabled)
       : tags.find((t) => t.enabled);
@@ -1365,20 +1603,40 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
       setClickStatusNote({ kind: 'warn', text: 'Enable at least one Tag rule first.' });
       return;
     }
-    const prevArmed = armedRef.current;
-    const prevFired = firedThisRoundRef.current;
-    const prevLast = lastClickAtRef.current;
-    armedRef.current = true;
-    firedThisRoundRef.current = false;
-    lastClickAtRef.current = 0;
+    if (!lockedTargetRef.current || !targetLockedRef.current) {
+      setClickStatusNote({ kind: 'warn', text: 'Lock a target button first before running Match Test.' });
+      pushMatchClickLog(chosenRule.label, 'NO_TARGET', 'Lock target to run Match Test');
+      return;
+    }
 
-    // Dispatch synthetic payload through the EXACT sub-ms matcher + clicker
-    const syntheticText = chosenRule.mode === 'regex' ? chosenRule.pattern.replace(/\\b|\^|\$/g, '') : `MATCH_TEST ${chosenRule.pattern}`;
-    const ok = matchAndFire(syntheticText);
+    // Build a valid synthetic payload for contains, exact, regex, json, KV, and JSONPath rules
+    const p = chosenRule.pattern.trim();
+    let syntheticText = `MATCH_TEST ${p}`;
+    if (chosenRule.mode === 'regex') {
+      syntheticText = p.replace(/\\b|\^|\$/g, '');
+    } else if (chosenRule.mode === 'exact') {
+      syntheticText = p;
+    } else if (chosenRule.mode === 'json' || p.startsWith('{') || /^"[^"]+"\s*:/.test(p)) {
+      if (p.startsWith('{') || p.startsWith('[')) {
+        syntheticText = p;
+      } else if (/^"[^"]+"\s*:/.test(p)) {
+        syntheticText = `{${p}}`;
+      } else if (p.startsWith('$.')) {
+        const key = p.replace(/^\$\.+/, '').split('.')[0] || 'test';
+        syntheticText = JSON.stringify({ [key]: 1 });
+      } else {
+        const kv = p.match(/^([a-zA-Z_][a-zA-Z0-9_.-]*)\s*(?:==|=)\s*(.+)$/);
+        if (kv) {
+          const valRaw = kv[2].trim().replace(/^["']|["']$/g, '');
+          const parsedVal = valRaw === 'true' ? true : valRaw === 'false' ? false : Number.isFinite(Number(valRaw)) && valRaw !== '' ? Number(valRaw) : valRaw;
+          syntheticText = JSON.stringify({ [kv[1]]: parsedVal });
+        } else {
+          syntheticText = p;
+        }
+      }
+    }
 
-    armedRef.current = prevArmed;
-    firedThisRoundRef.current = prevFired;
-    lastClickAtRef.current = prevLast;
+    const ok = matchAndFire(syntheticText, true);
     if (!ok) {
       setClickStatusNote((prev) => prev || { kind: 'warn', text: `Rule "${chosenRule.label}" did not match synthetic test.` });
     }
@@ -1670,6 +1928,7 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
                   >
                     <option value="contains">Contains</option>
                     <option value="exact">Exact</option>
+                    <option value="json">JSON / KV</option>
                     <option value="regex">Regex</option>
                   </select>
                   <label className="flex cursor-pointer items-center gap-1 font-mono text-[10px] text-red-300/80">
@@ -1681,6 +1940,15 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
                     />
                     Aa
                   </label>
+                  <label className="flex cursor-pointer items-center gap-1 font-mono text-[9px] text-red-200/90" title="Auto-arm clicker when adding a tag">
+                    <input
+                      type="checkbox"
+                      checked={autoArmOnAdd}
+                      onChange={(e) => setAutoArmOnAdd(e.target.checked)}
+                      className="accent-red-500"
+                    />
+                    Auto-Arm
+                  </label>
                 </div>
                 <button
                   type="button"
@@ -1689,11 +1957,175 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
                   className="t4x-crimson-btn flex items-center gap-1 rounded-lg px-2.5 py-1 font-mono text-[10px] font-bold uppercase tracking-wider disabled:opacity-40"
                 >
                   <Plus className="h-3 w-3" />
-                  Add Tag
+                  {autoArmOnAdd ? 'Add & Arm' : 'Add Tag'}
                 </button>
+              </div>
+              <div className="font-mono text-[8px] text-red-300/60">
+                Supports comma-separated multi-tags, JSON &#123;&quot;k&quot;:&quot;v&quot;&#125;, KV k=v, JSONPath $.k
               </div>
               {badRegex && (
                 <div className="font-mono text-[10px] text-amber-300">Invalid regular expression.</div>
+              )}
+            </div>
+
+            {/* Instant Match-Click Bar inside Tags tab */}
+            <div className="space-y-1.5 rounded-xl border border-red-500/40 bg-black/60 p-2">
+              <div className="flex items-center justify-between gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleToggleArmed}
+                  className={`flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[9px] font-bold uppercase tracking-wider transition ${
+                    armed
+                      ? 'border-emerald-300/80 bg-emerald-600/35 text-emerald-100 shadow-[0_0_10px_rgba(16,185,129,0.45)]'
+                      : 'border-red-500/35 bg-red-950/50 text-red-200 hover:border-red-400'
+                  }`}
+                >
+                  <Zap className="h-3 w-3" />
+                  {armed ? 'ARMED ON' : 'PAUSED'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (targetLocked && lockedTarget) {
+                      setActiveTab('auto');
+                    } else {
+                      setPinPlacing(false);
+                      setPicking(true);
+                      setOpen(false);
+                    }
+                  }}
+                  className={`flex min-w-0 flex-1 items-center justify-center gap-1 truncate rounded-md border px-1.5 py-0.5 font-mono text-[9px] font-bold ${
+                    targetLocked && lockedTarget
+                      ? 'border-emerald-400/45 bg-emerald-950/35 text-emerald-200'
+                      : 'border-amber-400/50 bg-amber-950/35 text-amber-200'
+                  }`}
+                >
+                  <Crosshair className="h-3 w-3 shrink-0" />
+                  <span className="truncate">
+                    {targetLocked && lockedTarget ? lockedTarget.label : 'Pick Target'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRoundOnce((v) => {
+                      const next = !v;
+                      if (!next) {
+                        firedThisRoundRef.current = false;
+                        setRoundLockedFired(false);
+                      }
+                      return next;
+                    });
+                  }}
+                  className={`shrink-0 rounded-md border px-1.5 py-0.5 font-mono text-[9px] font-bold ${
+                    roundOnce
+                      ? 'border-red-400 bg-red-600/35 text-white'
+                      : 'border-red-500/25 bg-black/45 text-red-300/80'
+                  }`}
+                  title="Click once per round (1×/R) or unlimited (∞/R)"
+                >
+                  {roundOnce ? '1×/R' : '∞/R'}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-[1fr_1fr_auto] gap-1">
+                <button
+                  type="button"
+                  onClick={handleMatchNow}
+                  className="flex items-center justify-center gap-1 rounded-md border border-red-400/55 bg-red-900/40 py-1 font-mono text-[9px] font-bold uppercase text-red-100 hover:bg-red-800/50"
+                  title="Match current traffic immediately and click if matched"
+                >
+                  <Search className="h-3 w-3" />
+                  Match Now
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSimulateMatchTest}
+                  className="flex items-center justify-center gap-1 rounded-md border border-emerald-400/50 bg-emerald-950/40 py-1 font-mono text-[9px] font-bold uppercase text-emerald-100 hover:bg-emerald-900/50"
+                  title="Test full Match + Click pipeline"
+                >
+                  <Play className="h-3 w-3" />
+                  Match Test
+                </button>
+                <label className="flex items-center gap-1 rounded-md border border-red-500/30 bg-[#120407] px-1.5 py-0.5 font-mono text-[8px] text-red-300/80">
+                  CD
+                  <input
+                    type="number"
+                    min={0}
+                    max={10000}
+                    step={50}
+                    value={cooldownMs}
+                    onChange={(e) => setCooldownMs(Math.max(0, Math.min(10000, Number(e.target.value) || 0)))}
+                    className="w-10 bg-transparent text-right text-[9px] text-red-100 focus:outline-none"
+                  />
+                </label>
+              </div>
+
+              <div className="grid grid-cols-4 gap-1 rounded-md border border-red-500/20 bg-black/50 p-1 text-center font-mono text-[8px]">
+                <div>
+                  <span className="text-red-400/80">MATCH </span>
+                  <span className="font-bold text-emerald-300">{lastMatchMs !== null ? `${lastMatchMs.toFixed(1)}` : '--'}</span>
+                </div>
+                <div>
+                  <span className="text-red-400/80">CLK </span>
+                  <span className="font-bold text-emerald-300">{lastClickMs !== null ? `${lastClickMs.toFixed(1)}` : '--'}</span>
+                </div>
+                <div>
+                  <span className="text-red-400/80">TOT </span>
+                  <span className="font-bold text-white">{lastLatencyMs !== null ? `${lastLatencyMs.toFixed(1)}` : '--'}</span>
+                </div>
+                <div>
+                  <span className="text-red-400/80">HIT </span>
+                  <span className="font-bold text-red-100">{clickHits}</span>
+                </div>
+              </div>
+
+              {roundLockedFired && (
+                <button
+                  type="button"
+                  onClick={handleResetRoundLock}
+                  className="flex w-full items-center justify-center gap-1 rounded border border-amber-400/55 bg-amber-950/40 py-0.5 font-mono text-[9px] font-bold uppercase text-amber-100"
+                >
+                  <RotateCcw className="h-2.5 w-2.5" />
+                  Unlock 1×/R Lock
+                </button>
+              )}
+
+              {clickStatusNote && (
+                <div
+                  className={`flex items-start gap-1 rounded border px-1.5 py-1 font-mono text-[9px] ${
+                    clickStatusNote.kind === 'ok'
+                      ? 'border-emerald-400/40 bg-emerald-950/35 text-emerald-200'
+                      : 'border-amber-400/40 bg-amber-950/35 text-amber-200'
+                  }`}
+                >
+                  <span>{clickStatusNote.text}</span>
+                </div>
+              )}
+
+              {matchClickLog.length > 0 && (
+                <div className="max-h-24 space-y-0.5 overflow-y-auto rounded border border-red-500/20 bg-black/45 p-1 font-mono text-[8px]">
+                  {matchClickLog.map((entry) => (
+                    <div key={entry.id} className="flex items-center justify-between gap-1">
+                      <span className="shrink-0 text-red-400/70">{entry.time}</span>
+                      <span className="truncate font-bold text-red-100">{entry.tag}</span>
+                      <span
+                        className={`shrink-0 rounded px-1 ${
+                          entry.status === 'CLICKED'
+                            ? 'bg-emerald-700/40 text-emerald-200'
+                            : entry.status === 'NO_TARGET' || entry.status === 'CD' || entry.status === '1x/R'
+                              ? 'bg-amber-700/35 text-amber-200'
+                              : 'bg-red-950 text-red-300'
+                        }`}
+                      >
+                        {entry.status}
+                        {entry.latencyMs !== null ? ` ${entry.latencyMs.toFixed(1)}ms` : ''}
+                      </span>
+                    </div>
+                  ))}
+                </div>
               )}
             </div>
 
@@ -1795,6 +2227,600 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
                     </div>
                   );
                 })
+              )}
+            </div>
+
+            {/* TriggerTap v5.0 Local Analytics Engine */}
+            <div className="space-y-2 rounded-xl border border-red-500/35 bg-[#120407] p-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono text-[10px] font-bold tracking-[0.14em] text-red-200 uppercase">
+                  TriggerTap v5.0 Engine
+                </span>
+                <span className="rounded border border-red-500/30 bg-red-950/60 px-1.5 py-0.5 font-mono text-[9px] text-red-300">
+                  {v5Panel ? 'OPEN' : 'MIN'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-6 gap-1">
+                {(
+                  [
+                    { id: 'find', label: 'Find' },
+                    { id: 'seq', label: 'Seq' },
+                    { id: 'deep', label: 'Deep' },
+                    { id: 'dist', label: 'Dist' },
+                    { id: 'hist', label: 'Hist' },
+                    { id: 'ucmie', label: 'UCMIE' },
+                  ] as const
+                ).map((item) => {
+                  const active = v5Panel === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setV5Panel((prev) => (prev === item.id ? null : item.id))}
+                      className={`rounded-lg border px-0.5 py-1 font-mono text-[9px] font-bold transition ${
+                        active
+                          ? 'border-red-400 bg-red-600/80 text-white'
+                          : 'border-red-500/25 bg-black/45 text-red-300/80 hover:border-red-400/50 hover:text-red-100'
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {v5Panel === 'find' && (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-1">
+                    <div className="flex gap-1">
+                      {(
+                        [
+                          { id: 'all', label: `All ${liveDiscoveredTags.length}` },
+                          { id: 'once', label: '1×/R' },
+                          { id: 'json', label: 'JSON' },
+                          { id: 'wsapi', label: 'WS/API' },
+                        ] as const
+                      ).map((f) => (
+                        <button
+                          key={f.id}
+                          type="button"
+                          onClick={() => setFindFilter(f.id)}
+                          className={`rounded border px-1.5 py-0.5 font-mono text-[9px] ${
+                            findFilter === f.id
+                              ? 'border-red-400 bg-red-700/70 text-white'
+                              : 'border-red-500/25 bg-black/40 text-red-300/75'
+                          }`}
+                        >
+                          {f.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  {filteredLiveTags.length === 0 ? (
+                    <div className="rounded-lg border border-red-500/15 bg-black/35 p-2.5 text-center font-mono text-[10px] text-red-300/65">
+                      No discovered tags yet. Capture traffic or load a file in Files tab.
+                    </div>
+                  ) : (
+                    <div className="max-h-60 space-y-1 overflow-y-auto pr-0.5">
+                      {filteredLiveTags.map((item) => (
+                        <div
+                          key={`${item.cat}-${item.tag}`}
+                          className={`rounded-lg border px-2 py-1.5 ${
+                            item.oncePerRound && !item.isPostCrash
+                              ? 'border-emerald-500/40 bg-emerald-950/15'
+                              : 'border-red-500/25 bg-black/40'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1.5">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1">
+                                <span className="shrink-0 rounded bg-red-950 px-1 py-0.2 font-mono text-[8px] font-bold text-red-200">
+                                  {item.cat}
+                                </span>
+                                {item.oncePerRound && (
+                                  <span className="shrink-0 rounded bg-emerald-900/60 px-1 font-mono text-[8px] text-emerald-200">
+                                    1×/R
+                                  </span>
+                                )}
+                                {item.isPostCrash && (
+                                  <span className="shrink-0 rounded bg-amber-900/60 px-1 font-mono text-[8px] text-amber-200">
+                                    POST
+                                  </span>
+                                )}
+                              </div>
+                              <div className="mt-0.5 truncate font-mono text-[10px] font-bold text-red-100">
+                                {item.tag}
+                              </div>
+                              <div className="font-mono text-[8px] text-red-300/70">
+                                {item.hits} hit · {item.roundsHit}/{item.totalRounds}R · score {item.score}
+                                {item.lastDeltaMs !== null ? ` · -${item.lastDeltaMs}ms` : ''}
+                              </div>
+                            </div>
+                            <div className="flex shrink-0 flex-col gap-1">
+                              <button
+                                type="button"
+                                onClick={() => applyPatternRule(item.tag, item.mode, true)}
+                                className="rounded border border-red-400/50 bg-red-700/70 px-1.5 py-0.5 font-mono text-[8px] font-bold text-white"
+                              >
+                                Use+Arm
+                              </button>
+                              <div className="flex gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => applyPatternRule(item.tag, item.mode, false)}
+                                  className="flex-1 rounded border border-red-500/35 bg-black/50 px-1 py-0.5 font-mono text-[8px] text-red-200"
+                                >
+                                  +Add
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => copySafe(`find-${item.tag}`, item.tag)}
+                                  className="rounded border border-red-500/35 bg-black/50 px-1 py-0.5 font-mono text-[8px] text-red-200"
+                                >
+                                  {copiedId === `find-${item.tag}` ? 'OK' : 'Cp'}
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {v5Panel === 'seq' && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="font-mono text-[9px] uppercase text-red-300/70">Lookback</span>
+                    <div className="flex gap-1">
+                      {([500, 1500, 3500, 10000] as const).map((ms) => (
+                        <button
+                          key={ms}
+                          type="button"
+                          onClick={() => setSeqLookbackMs(ms)}
+                          className={`rounded border px-1.5 py-0.5 font-mono text-[9px] ${
+                            seqLookbackMs === ms
+                              ? 'border-red-400 bg-red-700/70 text-white'
+                              : 'border-red-500/25 bg-black/40 text-red-300/75'
+                          }`}
+                        >
+                          {ms >= 1000 ? `${ms / 1000}s` : `${ms}ms`}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1">
+                    {NET_CAT_LIST.map((cat) => {
+                      const on = seqCatFilter[cat.id];
+                      const cnt = seqReport.categoryCounts[cat.id] || 0;
+                      return (
+                        <button
+                          key={cat.id}
+                          type="button"
+                          onClick={() => toggleSeqCat(cat.id)}
+                          className={`rounded border px-1.5 py-0.5 font-mono text-[9px] transition ${
+                            on
+                              ? 'border-red-500/50 bg-red-950/60 text-red-100'
+                              : 'border-red-500/15 bg-black/40 text-red-400/45'
+                          }`}
+                        >
+                          {cat.label} {cnt}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {seqReport.topAssets.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="font-mono text-[9px] uppercase tracking-wider text-red-300/70">
+                        Repeating Pre-Crash Assets
+                      </div>
+                      {seqReport.topAssets
+                        .filter((a) => seqCatFilter[a.netCat])
+                        .slice(0, 5)
+                        .map((asset) => (
+                          <div
+                            key={asset.key}
+                            className="flex items-center justify-between gap-1.5 rounded-lg border border-red-500/20 bg-black/40 px-2 py-1"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1 font-mono text-[10px] text-red-100">
+                                <span className="rounded bg-red-950 px-1 text-[8px] text-red-300">
+                                  {asset.netCat}
+                                </span>
+                                <span className="truncate">{asset.fileName}</span>
+                              </div>
+                              <div className="font-mono text-[9px] text-red-300/65">
+                                {asset.hitPct}% ({asset.crashHits}/{asset.totalCrashes}) · -{asset.avgDeltaMs}ms · ±{asset.jitterMs}ms
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => applyPatternRule(asset.candidateTag, 'contains', true)}
+                              className="shrink-0 rounded border border-red-500/45 bg-red-900/40 px-1.5 py-0.5 font-mono text-[9px] font-bold text-red-100 hover:bg-red-700/60"
+                            >
+                              +Use
+                            </button>
+                          </div>
+                        ))}
+                    </div>
+                  )}
+
+                  {seqReport.chains.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="font-mono text-[9px] uppercase tracking-wider text-red-300/70">
+                        Category Chains
+                      </div>
+                      {seqReport.chains.map((ch) => (
+                        <div
+                          key={ch.chain}
+                          className="flex items-center justify-between rounded border border-red-500/20 bg-black/35 px-2 py-1 font-mono text-[9px] text-red-200"
+                        >
+                          <span className="truncate">{ch.chain}</span>
+                          <span className="shrink-0 text-red-300/70">
+                            x{ch.count} · -{ch.avgEndDeltaMs}ms
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {seqReport.sequences.length === 0 ? (
+                    <div className="rounded-lg border border-red-500/15 bg-black/35 p-2.5 text-center font-mono text-[10px] text-red-300/65">
+                      No crash sequence yet. Capture traffic or load a file in Files tab.
+                    </div>
+                  ) : (
+                    <div className="max-h-44 space-y-1.5 overflow-y-auto pr-0.5">
+                      {seqReport.sequences.slice(0, 3).map((seq) => {
+                        const visibleItems = seq.items.filter((it) => seqCatFilter[it.netCat]).slice(-8);
+                        return (
+                          <div key={seq.id} className="rounded-lg border border-red-500/25 bg-black/45 p-1.5">
+                            <div className="mb-1 flex items-center justify-between font-mono text-[9px] text-red-200">
+                              <span>CRASH {seq.crashMult > 0 ? `${seq.crashMult.toFixed(2)}x` : ''}</span>
+                              <span className="text-red-300/65">{seq.crashTime}</span>
+                            </div>
+                            <div className="space-y-0.5">
+                              {visibleItems.map((it, idx) => (
+                                <div
+                                  key={`${seq.id}-${idx}`}
+                                  className="flex items-center justify-between gap-1 font-mono text-[9px] text-red-100/90"
+                                >
+                                  <div className="flex min-w-0 flex-1 items-center gap-1">
+                                    <span className="text-red-400/70">#{idx + 1}</span>
+                                    <span className="rounded bg-red-950/90 px-1 text-[8px] text-red-300">
+                                      {it.netCat}
+                                    </span>
+                                    <span className="truncate">{it.fileName}</span>
+                                  </div>
+                                  <div className="flex shrink-0 items-center gap-1">
+                                    <span className="text-red-300/70">-{it.deltaBeforeCrashMs}ms</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => applyPatternRule(it.tagHint || it.cleanPath, 'contains', true)}
+                                      className="rounded border border-red-500/35 px-1 text-[8px] text-red-200 hover:bg-red-700/50"
+                                    >
+                                      +Use
+                                    </button>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {v5Panel === 'deep' && (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap gap-1 font-mono text-[9px] text-red-300/75">
+                    {NET_CAT_LIST.map((cat) => (
+                      <span key={cat.id} className="rounded border border-red-500/20 bg-black/40 px-1.5 py-0.5">
+                        {cat.label}:{seqReport.categoryCounts[cat.id] || 0}
+                      </span>
+                    ))}
+                  </div>
+                  {deepCandidates.length === 0 ? (
+                    <div className="rounded-lg border border-red-500/15 bg-black/35 p-2.5 text-center font-mono text-[10px] text-red-300/65">
+                      No multi-source tag candidates yet.
+                    </div>
+                  ) : (
+                    <div className="max-h-56 space-y-1 overflow-y-auto pr-0.5">
+                      {deepCandidates.map((cand) => (
+                        <div
+                          key={cand.tag}
+                          className="flex items-center justify-between gap-1.5 rounded-lg border border-red-500/25 bg-black/40 px-2 py-1.5"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate font-mono text-[10px] font-bold text-red-100">
+                              {cand.tag}
+                            </div>
+                            <div className="font-mono text-[9px] text-red-300/70">
+                              [{cand.sources.join(',')}] · score {cand.score}
+                              {cand.hitPct > 0 ? ` · ${cand.hitPct}%` : ''}
+                              {cand.avgDeltaMs !== null ? ` · -${cand.avgDeltaMs}ms` : ''}
+                            </div>
+                          </div>
+                          <div className="flex shrink-0 gap-1">
+                            <button
+                              type="button"
+                              onClick={() => applyPatternRule(cand.tag, 'contains', true)}
+                              className="rounded border border-red-400/50 bg-red-700/60 px-1.5 py-0.5 font-mono text-[9px] font-bold text-white"
+                            >
+                              Use
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => applyPatternRule(cand.tag, 'contains', false)}
+                              className="rounded border border-red-500/35 bg-black/50 px-1.5 py-0.5 font-mono text-[9px] text-red-200"
+                            >
+                              +Add
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {v5Panel === 'dist' && (
+                <div className="space-y-2">
+                  <div className="grid grid-cols-4 gap-1 text-center font-mono">
+                    <div className="rounded border border-red-500/25 bg-black/40 p-1.5">
+                      <div className="text-[11px] font-bold text-red-100">{distStats.total}</div>
+                      <div className="text-[8px] text-red-300/65">TOTAL</div>
+                    </div>
+                    <div className="rounded border border-red-500/25 bg-black/40 p-1.5">
+                      <div className="text-[11px] font-bold text-red-100">{distStats.avg}x</div>
+                      <div className="text-[8px] text-red-300/65">AVG</div>
+                    </div>
+                    <div className="rounded border border-red-500/25 bg-black/40 p-1.5">
+                      <div className="text-[11px] font-bold text-red-100">{distStats.median}x</div>
+                      <div className="text-[8px] text-red-300/65">MED</div>
+                    </div>
+                    <div className="rounded border border-red-500/25 bg-black/40 p-1.5">
+                      <div className="text-[11px] font-bold text-red-100">{distStats.above2xPct}%</div>
+                      <div className="text-[8px] text-red-300/65">2X+</div>
+                    </div>
+                  </div>
+                  <div className="space-y-1.5">
+                    {distStats.buckets.map((bk) => (
+                      <div key={bk.label} className="space-y-0.5 font-mono text-[9px]">
+                        <div className="flex items-center justify-between text-red-200">
+                          <span>{bk.label}</span>
+                          <span className="text-red-300/75">
+                            {bk.count} ({bk.pct}%)
+                          </span>
+                        </div>
+                        <svg viewBox="0 0 100 6" preserveAspectRatio="none" className="h-1.5 w-full rounded bg-black/60">
+                          <rect
+                            x="0"
+                            y="0"
+                            width={bk.count > 0 ? Math.max(2, bk.pct) : 0}
+                            height="6"
+                            rx="2"
+                            fill={bk.color}
+                          />
+                        </svg>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {v5Panel === 'hist' && (
+                <div className="space-y-2">
+                  <div className="flex items-center gap-2 font-mono text-[9px] text-red-200">
+                    <label className="flex items-center gap-1">
+                      <span>MinR</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={20}
+                        value={histMinSamples}
+                        onChange={(e) => setHistMinSamples(Math.max(1, Number(e.target.value) || 1))}
+                        className="w-11 rounded border border-red-500/35 bg-black/50 px-1 py-0.5 text-[10px] text-red-100"
+                      />
+                    </label>
+                    <label className="flex items-center gap-1">
+                      <span>Conf%</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        value={histMinConf}
+                        onChange={(e) => setHistMinConf(Math.max(0, Math.min(100, Number(e.target.value) || 0)))}
+                        className="w-12 rounded border border-red-500/35 bg-black/50 px-1 py-0.5 text-[10px] text-red-100"
+                      />
+                    </label>
+                  </div>
+
+                  {histPredictions.length === 0 ? (
+                    <div className="rounded-lg border border-red-500/15 bg-black/35 p-2 text-center font-mono text-[10px] text-red-300/65">
+                      No historical predictions match these thresholds yet.
+                    </div>
+                  ) : (
+                    <div className="max-h-40 space-y-1 overflow-y-auto pr-0.5">
+                      {histPredictions.map((pred) => (
+                        <div
+                          key={pred.tag}
+                          className="rounded-lg border border-red-500/25 bg-black/40 px-2 py-1.5"
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="truncate font-mono text-[10px] font-bold text-red-100">
+                              {pred.tag}
+                            </span>
+                            <span className="shrink-0 font-mono text-[9px] text-red-300">
+                              {pred.confidence}%
+                            </span>
+                          </div>
+                          <div className="mt-0.5 flex flex-wrap items-center justify-between gap-1 font-mono text-[9px] text-red-300/70">
+                            <span>
+                              n={pred.samples} · -{pred.predOffsetMs}ms · ±{pred.jitterMs}ms
+                              {pred.isVariableTiming ? ` · VAR p10:${pred.p10OffsetMs}` : ''}
+                            </span>
+                            <div className="flex gap-1">
+                              <button
+                                type="button"
+                                onClick={() => applyPatternRule(pred.tag, 'contains', true)}
+                                className="rounded border border-red-400/50 bg-red-700/60 px-1 text-[8px] font-bold text-white"
+                              >
+                                Use
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => applyPatternRule(pred.tag, 'contains', false)}
+                                className="rounded border border-red-500/35 px-1 text-[8px] text-red-200"
+                              >
+                                +Add
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => copySafe(`hist-${pred.tag}`, pred.tag)}
+                                className="rounded border border-red-500/35 px-1 text-[8px] text-red-200"
+                              >
+                                {copiedId === `hist-${pred.tag}` ? 'OK' : 'Copy'}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Content / Payload Tag Analyzer */}
+                  <div className="space-y-1.5 border-t border-red-500/20 pt-2">
+                    <div className="flex items-center justify-between">
+                      <span className="font-mono text-[9px] font-bold uppercase tracking-wider text-red-200">
+                        Content Tag Analyzer
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleLoadLastExchangePayload}
+                        disabled={exchanges.length === 0}
+                        className="rounded border border-red-500/35 bg-black/50 px-1.5 py-0.5 font-mono text-[9px] text-red-200 disabled:opacity-40"
+                      >
+                        Load Last
+                      </button>
+                    </div>
+                    <textarea
+                      value={contentAnalyzeInput}
+                      onChange={(e) => setContentAnalyzeInput(e.target.value)}
+                      placeholder="Paste WS / API JSON payload to extract tags..."
+                      rows={3}
+                      className="w-full resize-none rounded-lg border border-red-500/30 bg-black/50 p-1.5 font-mono text-[10px] text-red-100 placeholder:text-red-400/45 focus:border-red-400 focus:outline-none"
+                    />
+                    {contentSuggestions.length > 0 && (
+                      <div className="space-y-1">
+                        {contentSuggestions.map((s) => (
+                          <div
+                            key={s.tag}
+                            className="flex items-center justify-between gap-1.5 rounded border border-red-500/20 bg-black/40 px-2 py-1"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate font-mono text-[10px] text-red-100">{s.tag}</div>
+                              <div className="font-mono text-[8px] text-red-300/65">
+                                {s.reason} · score {s.score}
+                                {s.alreadyActive ? ' · ACTIVE' : ''}
+                              </div>
+                            </div>
+                            <div className="flex shrink-0 gap-1">
+                              <button
+                                type="button"
+                                onClick={() => applyPatternRule(s.tag, 'contains', true)}
+                                className="rounded border border-red-400/50 bg-red-700/60 px-1.5 py-0.5 font-mono text-[8px] font-bold text-white"
+                              >
+                                Use
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => applyPatternRule(s.tag, 'contains', false)}
+                                className="rounded border border-red-500/35 px-1.5 py-0.5 font-mono text-[8px] text-red-200"
+                              >
+                                +Add
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {v5Panel === 'ucmie' && (
+                <div className="space-y-2">
+                  <div className="rounded-lg border border-red-500/35 bg-red-950/35 px-2.5 py-1.5 font-mono">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-bold text-red-100">{ucmieSnap.signal}</span>
+                      <span className="text-[10px] text-red-200">
+                        {ucmieSnap.activeModules}/20 ON
+                      </span>
+                    </div>
+                    <div className="mt-0.5 text-[9px] text-red-300/75">
+                      Conf {ucmieSnap.confidence}% · Rel {ucmieSnap.reliability}% · Src {ucmieSnap.indepSources} · R {ucmieSnap.roundsCount}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-1 font-mono text-[9px]">
+                    <div className="rounded border border-red-500/20 bg-black/40 px-1.5 py-1">
+                      <div className="text-red-300/65">EMA5 / 13</div>
+                      <div className="font-bold text-red-100">
+                        {ucmieSnap.ema5} / {ucmieSnap.ema13}
+                      </div>
+                    </div>
+                    <div className="rounded border border-red-500/20 bg-black/40 px-1.5 py-1">
+                      <div className="text-red-300/65">RSI7 / Sup</div>
+                      <div className="font-bold text-red-100">
+                        {ucmieSnap.rsi7} / {ucmieSnap.support}x
+                      </div>
+                    </div>
+                    <div className="rounded border border-red-500/20 bg-black/40 px-1.5 py-1">
+                      <div className="text-red-300/65">Wilson 2x</div>
+                      <div className="font-bold text-red-100">{ucmieSnap.wilsonPct}%</div>
+                    </div>
+                    <div className="rounded border border-red-500/20 bg-black/40 px-1.5 py-1">
+                      <div className="text-red-300/65">Chi2</div>
+                      <div className={`font-bold ${ucmieSnap.chi2Passed ? 'text-emerald-300' : 'text-red-200'}`}>
+                        {ucmieSnap.chi2}
+                      </div>
+                    </div>
+                    <div className="rounded border border-red-500/20 bg-black/40 px-1.5 py-1">
+                      <div className="text-red-300/65">Runs Z</div>
+                      <div className={`font-bold ${ucmieSnap.runsPassed ? 'text-emerald-300' : 'text-red-200'}`}>
+                        {ucmieSnap.runsZ}
+                      </div>
+                    </div>
+                    <div className="rounded border border-red-500/20 bg-black/40 px-1.5 py-1">
+                      <div className="text-red-300/65">Events</div>
+                      <div className="font-bold text-red-100">{ucmieSnap.eventsCount}</div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1">
+                    {ucmieSnap.modules.map((mod) => (
+                      <button
+                        key={mod.id}
+                        type="button"
+                        onClick={() => toggleUcmieModule(mod.id)}
+                        className={`flex items-center justify-between rounded border px-1.5 py-1 font-mono text-[9px] transition ${
+                          mod.enabled
+                            ? 'border-red-500/35 bg-red-950/35 text-red-100'
+                            : 'border-red-500/15 bg-black/40 text-red-400/45'
+                        }`}
+                      >
+                        <span className="truncate">{mod.code}</span>
+                        <span className="ml-1 shrink-0 text-[8px]">{mod.enabled ? mod.score : 'OFF'}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
               )}
             </div>
           </div>
@@ -1993,7 +3019,7 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
                     ? exchangeToRawRequest(selectedExchange)
                     : previewSide === 'headers'
                       ? selectedExchange.responseHeaders.map((h) => `${h.name}: ${h.value}`).join('\n') || '(no headers)'
-                      : tryPrettyFormat(selectedExchange.responseBody, selectedExchange.mimeType) || '(empty body)'}
+                      : prettyJsonIfPossible(selectedExchange.responseBody) || tryPrettyFormat(selectedExchange.responseBody, selectedExchange.mimeType) || '(empty body)'}
                 </pre>
               </div>
             )}
@@ -2045,8 +3071,8 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
                     <div className="font-bold text-red-100">{analysis.printableRatio}%</div>
                   </div>
                   <div className="rounded-lg border border-red-500/20 bg-red-950/20 p-1.5">
-                    <div className="text-[8px] text-red-400">JSON VALID</div>
-                    <div className="font-bold text-red-100">{analysis.isJson ? 'YES' : 'NO'}</div>
+                    <div className="text-[8px] text-red-400">FORMAT</div>
+                    <div className="font-bold text-red-100">{analysis.detectedFormat}</div>
                   </div>
                   <div className="rounded-lg border border-red-500/20 bg-red-950/20 p-1.5">
                     <div className="text-[8px] text-red-400">HASH TOKENS</div>
@@ -2057,6 +3083,18 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
                     <div className="font-bold text-red-100">{analysis.lineCount}</div>
                   </div>
                 </div>
+
+                {analysis.verdict && (
+                  <div className="rounded-lg border border-red-500/25 bg-red-950/30 px-2 py-1.5 text-[9px] leading-relaxed text-red-200">
+                    {analysis.verdict}
+                  </div>
+                )}
+
+                {analysis.verdict && (
+                  <div className="rounded-lg border border-red-500/25 bg-red-950/30 px-2 py-1.5 text-[9px] leading-relaxed text-red-200">
+                    {analysis.verdict}
+                  </div>
+                )}
 
                 {analysis.sha256 && (
                   <div className="truncate text-[9px] text-red-300/80">
