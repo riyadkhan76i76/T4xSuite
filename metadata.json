@@ -1,0 +1,5 @@
+{
+  "name": "T4xSuite",
+  "description": "Open-source web security testing workbench with HTTP/HTTPS inspecting proxy, HAR traffic history, passive security checks, multi-tab Repeater, Decoder, Comparer, Intruder Lite, and modular .t4x Hub.",
+  "requestFramePermissions": []
+}
