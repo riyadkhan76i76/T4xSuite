@@ -9,9 +9,34 @@ on:
   workflow_dispatch:
 
 jobs:
-  build:
+  detect:
     runs-on: ubuntu-latest
+    outputs:
+      has_android: ${{ steps.check.outputs.has_android }}
+      has_web: ${{ steps.check.outputs.has_web }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
 
+      - name: Detect project targets
+        id: check
+        run: |
+          if [ -f "T4xSuite/build.sh" ]; then
+            echo "has_android=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_android=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -f "package.json" ]; then
+            echo "has_web=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_web=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-apk:
+    name: Build Android APK
+    needs: detect
+    if: needs.detect.outputs.has_android == 'true'
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -45,7 +70,6 @@ jobs:
           T4X_STORE_PASS: ${{ secrets.T4X_STORE_PASS }}
           T4X_KEY_PASS: ${{ secrets.T4X_KEY_PASS }}
         run: |
-          test -f build.sh || { echo "Missing T4xSuite/build.sh — ensure the native Android source directory exists in this repo."; exit 1; }
           chmod +x build.sh
           ./build.sh
 
@@ -54,3 +78,33 @@ jobs:
         with:
           name: T4xSuite-APK
           path: T4xSuite/build/T4xSuite.apk
+
+  build-web:
+    name: Build Web Workbench
+    needs: detect
+    if: needs.detect.outputs.has_web == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Type-check
+        run: npm run lint
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Upload Built Web App
+        uses: actions/upload-artifact@v6
+        with:
+          name: T4xSuite-Web-Dist
+          path: dist
