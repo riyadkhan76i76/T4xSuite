@@ -1,30 +1,33 @@
 # Contributing to T4xSuite
 
-Thank you for your interest in contributing to **T4xSuite**! Whether you are reporting a bug, requesting a new feature, fixing issues in the Kotlin source code, or publishing a new `.t4x` module to the Hub Store, we welcome your contributions.
+Thank you for your interest in contributing to **T4xSuite**! Whether you are reporting a bug, requesting a feature, fixing issues in the Kotlin/Rust source code, improving the UI, or publishing a new `.t4x` module to the Hub Store, we welcome your contributions.
 
 > **Responsible & Authorized Use:** T4xSuite is built exclusively for authorized security testing, research, and education. All contributions, modules, payloads, and documentation must adhere to ethical security standards.
 
 ---
 
 ## Table of Contents
-1. [Reporting Bugs](#1-reporting-bugs)
+1. [Reporting Bugs & Sharing Feedback](#1-reporting-bugs--sharing-feedback)
 2. [Requesting New Features (`enhancement`)](#2-requesting-new-features-enhancement)
 3. [Publishing `.t4x` Modules to the GitHub Store](#3-publishing-t4x-modules-to-the-github-store)
 4. [Contributing Code Fixes & Pull Requests](#4-contributing-code-fixes--pull-requests)
-5. [Security & Quality Guidelines](#5-security--quality-guidelines)
+5. [Local Building & Testing](#5-local-building--testing)
+6. [Security, AI Providers & Quality Guidelines](#6-security-ai-providers--quality-guidelines)
 
 ---
 
-## 1. Reporting Bugs
+## 1. Reporting Bugs & Sharing Feedback
 
-Before opening a new bug report, please search the [existing issues](https://github.com/tausifzaman/T4xSuite/issues) to see if the problem has already been reported.
+Before opening a new issue, please search the [existing issues](https://github.com/tausifzaman/T4xSuite/issues) to see if the problem or proposal has already been reported, and add any new details there.
 
 When submitting a bug report, please include:
-- **App Version:** (e.g., `v1.1.0`)
+- **App Version:** (e.g., `v1.6.0`)
 - **Android Version & Device:** (e.g., Android 14 / 15, device model)
 - **Mode:** In-App Browser or External Apps (VPN)
 - **Steps to Reproduce:** Clear, step-by-step instructions
-- **Expected vs. Actual Behavior:** What should happen vs. what happened (include screenshots or non-sensitive error messages if helpful)
+- **Expected vs. Actual Behavior:** What should happen vs. what happened (include sanitized screenshots or non-sensitive error messages if helpful)
+
+> Remove credentials, API keys, private target URLs, and sensitive traffic/task data before posting logs or screenshots.
 
 ---
 
@@ -32,9 +35,9 @@ When submitting a bug report, please include:
 
 Have an idea for a new pentesting feature, UI improvement, or workflow enhancement?
 
-1. Open a new **GitHub Issue** describing your use case and how the feature would work.
+1. Open a new **GitHub Issue** explaining what you were trying to do, how the feature would work, and what would make it easier.
 2. Apply the **`enhancement`** label to your issue so it can be tracked and prioritized properly.
-3. Keep feature proposals aligned with T4xSuite's core design principles: **lightweight, native Kotlin/JS/HTML, offline-capable, and privacy-respecting**.
+3. Keep feature proposals aligned with T4xSuite's core design principles: **lightweight, non-root, native Kotlin/Rust/Views, offline-capable, and privacy-respecting**.
 
 ---
 
@@ -45,7 +48,7 @@ Anyone can build and contribute custom **Tools** (`html_app`, `http_probe`, `reg
 ### Mandatory Rules Before Submitting
 1. **Read the `.t4x` Authoring Specification First:**
    Before creating or uploading any module, carefully read the full schema, security sandbox rules, icon constraints, and `window.T4x` bridge documentation here:
-   👉 **[T4xSuite `.t4x` Module Guide (`others/t4x.md`)](https://github.com/tausifzaman/T4xSuite/blob/main/others/t4x.md)**
+    **[T4xSuite `.t4x` Module Guide (`others/t4x.md`)](https://github.com/tausifzaman/T4xSuite/blob/main/others/t4x.md)**
 
 2. **Ensure Your Module `id` Is 100% Unique (No ID Collisions):**
    - Check `store/index.json` and the existing folders (`store/tools/`, `store/payloads/`, `store/wiki/`) before choosing your `"id"`.
@@ -66,18 +69,26 @@ Anyone can build and contribute custom **Tools** (`html_app`, `http_probe`, `reg
 
 ## 4. Contributing Code Fixes & Pull Requests
 
-This public repository hosts the core Kotlin source files (`.kt`) for transparency, community code review, and bug fixes (build scripts and signing toolchains are not included in this repository).
+This repository hosts the complete **Kotlin**, **Rust (`libt4x_core.so`)**, and **Android resources** source code inside the `T4xSuite/` directory. Every Pull Request is automatically built and checked via GitHub Actions.
 
-If you spot a bug, edge case, or logic issue in the Kotlin source code:
-
-1. **Inspect the Kotlin Source:** Review the relevant `.kt` files in the repository to pinpoint the root cause.
-2. **Keep Changes Clean & Focused:** Write idiomatic, self-contained Kotlin fixes without introducing external library dependencies or weakening existing TLS, VPN, or WebView sandbox checks.
-3. **Open a Pull Request:** Submit a clear PR describing the bug you found in the code, how your fix resolves it, and any edge cases considered. (If you prefer not to write code, you can also open an Issue pointing to the exact `.kt` file and problem.)
+### Pull Request Rules
+- **Start small:** A documentation correction, bug fix, or focused UI improvement is a great place to start. Check open PRs for overlapping work and reference the relevant issue number.
+- **One focused change per PR:** Keep each PR coherent and reviewable—it is the unit of review, not the unit of an entire feature. If a change has independent parts, split it into smaller PRs and note what each part depends on. If a PR is too large to review reliably, we may ask you to split it by subsystem.
+- **Security, proxy/VPN, concurrency & native Rust changes stay small:** Changes affecting TLS/CA handling, VPN capture, HTTP/2 pooling, concurrency, or `rust/t4x_core` are reviewed line by line. Split them early and keep the risky part isolated.
+- **Describe the change clearly:** State the problem, the behavior change, and what you tested (device/Android version or CI status). Pull requests with no description will be marked as requesting changes.
+- **Keep "Allow edits by maintainers" enabled:** Leave the maintainer-edit checkbox checked on PRs from personal forks so maintainers can resolve minor conflicts or apply small polish fixes without extra back-and-forth.
+- **Duplicate PRs:** When multiple PRs address the same issue, maintainers will generally prioritize the earliest complete, reviewable, and technically sound submission. Duplicate or superseded PRs may be closed with an explanation and a reference to the accepted PR. Original contributors will receive appropriate credit when their work is incorporated.
+- **Do not commit build artifacts or release notes:** Never commit `build/`, `rust/**/target/`, `*.apk`, or edit release changelogs/tags—maintainers handle releases and versioning.
 
 ---
 
-## 5. Security & Quality Guidelines
+## 5. Local Building & Testing
 
-- **No Secrets or Private Data:** Never commit signing keys (`*.jks`, `*.keystore`, `signing.env`), live API tokens, private target URLs, or captured customer data.
-- **No Remote Subresources in `html_app`:** HTML mini-apps must be 100% self-contained (`<style>` and `<script>` inline) and route all network calls exclusively through the bounded `window.T4x` bridge.
-- **Clean SVG Icons:** Omit `xmlns` and any `http://` or `https://` strings inside `icon_svg` (use `<svg viewBox="0 0 24 24" ...>` with basic `path`, `circle`, and `rect` elements).
+T4xSuite builds **without Gradle**, using a standalone shell pipeline (`T4xSuite/build.sh`).
+
+### Building on Linux / VPS / CI
+```bash
+cd T4xSuite
+chmod +x build.sh
+./build.sh 
+```
