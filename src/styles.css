@@ -1,3 +1,6 @@
+@import "tailwindcss/theme.css";
+@import "tailwindcss/utilities.css";
+
 @font-face {
   font-family: "T4xDisplay";
   src: url("/assets/yr.otf") format("opentype");
@@ -64,35 +67,78 @@
   }
 }
 
-* {
-  box-sizing: border-box;
-  -webkit-tap-highlight-color: transparent;
-}
+@layer base {
+  * {
+    box-sizing: border-box;
+    -webkit-tap-highlight-color: transparent;
+  }
 
-html,
-body,
-#root {
-  margin: 0;
-  padding: 0;
-  min-height: 100%;
-  background: #05070a;
-  color: var(--text);
-  font-family: var(--sans);
-  -webkit-font-smoothing: antialiased;
-}
+  html,
+  body,
+  #root {
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+    background: #05070a;
+    color: var(--text);
+    font-family: var(--sans);
+    -webkit-font-smoothing: antialiased;
+  }
 
-body {
-  background:
-    radial-gradient(circle at 50% 0%, rgba(214, 181, 109, 0.06), transparent 45%),
-    #05070a;
-}
+  body {
+    background:
+      radial-gradient(circle at 50% 0%, rgba(214, 181, 109, 0.06), transparent 45%),
+      #05070a;
+  }
 
-button,
-input,
-select,
-textarea {
-  font-family: inherit;
-  color: inherit;
+  button,
+  input,
+  select,
+  textarea {
+    font-family: inherit;
+    color: inherit;
+  }
+
+  [data-t4x-overlay="true"],
+  [data-t4x-overlay="true"] *,
+  [data-t4x-overlay="true"] *::before,
+  [data-t4x-overlay="true"] *::after {
+    box-sizing: border-box;
+    border-width: 0;
+    border-style: solid;
+    border-color: currentColor;
+  }
+
+  [data-t4x-overlay="true"] button,
+  [data-t4x-overlay="true"] input,
+  [data-t4x-overlay="true"] select,
+  [data-t4x-overlay="true"] textarea {
+    margin: 0;
+    padding: 0;
+    background-color: transparent;
+    background-image: none;
+    color: inherit;
+    font: inherit;
+    letter-spacing: inherit;
+    appearance: none;
+  }
+
+  [data-t4x-overlay="true"] button {
+    cursor: pointer;
+  }
+
+  [data-t4x-overlay="true"] select {
+    appearance: auto;
+  }
+
+  [data-t4x-overlay="true"] input[type="checkbox"] {
+    appearance: auto;
+  }
+
+  [data-t4x-overlay="true"] pre,
+  [data-t4x-overlay="true"] p {
+    margin: 0;
+  }
 }
 
 /* Outer centering wrapper for desktop viewing */
@@ -1112,3 +1158,72 @@ textarea {
   text-align: center;
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.65);
 }
+
+/* T4xSuite Crimson Tag Overlay theme */
+@layer components {
+  .t4x-crimson-badge {
+    border: 1px solid rgba(248, 113, 113, 0.72);
+    background:
+      radial-gradient(circle at 32% 24%, rgba(220, 38, 38, 0.68), rgba(45, 7, 13, 0.94) 68%, rgba(14, 3, 6, 0.98));
+    box-shadow:
+      0 0 0 1px rgba(239, 68, 68, 0.25),
+      0 10px 28px rgba(0, 0, 0, 0.78),
+      0 0 24px rgba(239, 68, 68, 0.42);
+  }
+
+  .t4x-crimson-panel {
+    border: 1px solid rgba(239, 68, 68, 0.48);
+    background:
+      linear-gradient(175deg, rgba(30, 8, 12, 0.96) 0%, rgba(14, 4, 7, 0.97) 58%, rgba(8, 2, 4, 0.98) 100%);
+    box-shadow:
+      inset 0 1px 0 rgba(254, 202, 202, 0.14),
+      0 18px 48px rgba(0, 0, 0, 0.88),
+      0 0 34px rgba(220, 38, 38, 0.28);
+  }
+
+  .t4x-crimson-btn {
+    border: 1px solid rgba(248, 113, 113, 0.62);
+    background: linear-gradient(180deg, rgba(185, 28, 28, 0.62), rgba(95, 12, 22, 0.88));
+    color: #fff1f2;
+    box-shadow:
+      inset 0 1px 0 rgba(254, 202, 202, 0.2),
+      0 0 12px rgba(239, 68, 68, 0.22);
+    transition: background-color 0.15s ease, border-color 0.15s ease, filter 0.15s ease;
+  }
+
+  .t4x-crimson-btn:hover:not(:disabled) {
+    border-color: rgba(252, 165, 165, 0.85);
+    filter: brightness(1.12);
+  }
+
+  .t4x-crimson-chip {
+    border: 1px solid rgba(248, 113, 113, 0.38);
+    background: rgba(127, 29, 29, 0.32);
+    color: #fecdd3;
+  }
+
+  .t4x-crimson-scroll {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(239, 68, 68, 0.45) rgba(0, 0, 0, 0.3);
+  }
+
+  .t4x-crimson-scroll::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  .t4x-crimson-scroll::-webkit-scrollbar-track {
+    background: rgba(0, 0, 0, 0.35);
+    border-radius: 999px;
+  }
+
+  .t4x-crimson-scroll::-webkit-scrollbar-thumb {
+    background: rgba(239, 68, 68, 0.45);
+    border-radius: 999px;
+  }
+
+  .t4x-crimson-scroll::-webkit-scrollbar-thumb:hover {
+    background: rgba(248, 113, 113, 0.68);
+  }
+}
+

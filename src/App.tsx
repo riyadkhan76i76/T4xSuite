@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeftRight,
   Crown,
@@ -21,6 +21,8 @@ import { HistoryTab } from './components/HistoryTab';
 import { RepeaterTab } from './components/RepeaterTab';
 import { HubTab } from './components/HubTab';
 import { AboutTab } from './components/AboutTab';
+import { TagOverlay } from './components/TagOverlay';
+import type { TrafficExchange } from './types';
 
 const DEFAULT_REPEATER_REQ = `GET /get HTTP/1.1
 Host: httpbin.org
@@ -140,6 +142,26 @@ export function App() {
   const updateTab = (id: string, patch: Partial<RepeaterTabModel>) => {
     setTabs((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)));
   };
+
+  const overlayExchanges = useMemo<TrafficExchange[]>(
+    () =>
+      exchanges.map((ex) => ({
+        id: ex.id,
+        timestamp: ex.timestamp,
+        method: ex.method,
+        scheme: ex.scheme,
+        host: ex.host,
+        path: ex.path,
+        url: ex.url,
+        status: ex.status,
+        mimeType: ex.mime,
+        requestHeaders: ex.requestHeaders.map((h) => ({ name: h.name, value: h.value })),
+        responseHeaders: ex.responseHeaders.map((h) => ({ name: h.name, value: h.value })),
+        requestBody: ex.requestBody,
+        responseBody: ex.responseBody,
+      })),
+    [exchanges]
+  );
 
   return (
     <div className="viewport-stage">
@@ -273,6 +295,10 @@ export function App() {
 
         {toast && <div className="toast">{toast}</div>}
       </div>
+      <TagOverlay
+        exchanges={overlayExchanges}
+        onSendToRepeater={(raw, scheme) => handleSendToRepeater(raw, scheme)}
+      />
     </div>
   );
 }
