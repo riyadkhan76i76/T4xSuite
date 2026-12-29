@@ -218,23 +218,45 @@ class TagOverlayController(
     private var selectedExchangeId: Long? = null
     private var previewSide = "response"
 
+    private data class MatchClickLogEntry(
+        val time: String,
+        val tag: String,
+        val status: String, // "CLICKED" | "CD" | "1x/R" | "NO_TARGET" | "BLOCKED" | "NO_MATCH"
+        val detail: String,
+        val latencyMs: Double?,
+    )
+
     private val tags = mutableListOf<TagRule>()
     @Volatile private var compiledRules: List<CompiledRule> = emptyList()
 
     // Clicker state
     private var clickerPrefs = ClickerPrefs()
     @Volatile private var armed = false
+    @Volatile private var autoArmOnAdd = true
     @Volatile private var firedThisRound = false
     @Volatile private var lastClickAtMs = 0L
     private var lockedViewRef: WeakReference<View>? = null
     private var clickHits = 0
     private var lastStatusNote: Pair<Boolean, String>? = null
+    private var lastMatchMs: Double? = null
+    private var lastClickMs: Double? = null
     private var lastLatencyMs: Double? = null
     private var lastTriggeredLabel: String? = null
+    private val matchClickLog = mutableListOf<MatchClickLogEntry>()
     private var pickingView = false
     private var pinPlacing = false
     private var pinX = 0f
     private var pinY = 0f
+
+    // TriggerTap v5.0 panel state
+    private var v5Panel: String? = "find"
+    private var findFilter = "all"
+    private var seqLookbackMs = 3500L
+    private val seqEnabledCats = TriggerTapEngine.NetAssetCategory.entries.toMutableSet()
+    private var histMinSamples = 1
+    private var histMinConf = 10
+    private var contentAnalyzeInput = ""
+    private val ucmieDisabledIds = mutableSetOf<Int>()
 
     // Round scanner state
     private var watchingRounds = false
@@ -242,6 +264,7 @@ class TagOverlayController(
     private val activeRoundExchanges = mutableListOf<ProxyExchange>()
     private val seenRoundIds = mutableSetOf<Long>()
     private val seenTriggerIds = mutableSetOf<Long>()
+    private val lastStreamLogLenById = HashMap<Long, Int>()
     private var scanResult: RoundScanResult? = null
     private var candidateFilter = CandidateFilter.ALL
 
@@ -293,7 +316,10 @@ class TagOverlayController(
         loadState()
         recompileRules()
         val initial = runCatching { historyProvider() }.getOrDefault(emptyList())
-        initial.forEach { seenTriggerIds.add(it.id) }
+        initial.forEach {
+            seenTriggerIds.add(it.id)
+            lastStreamLogLenById[it.id] = it.streamLog.length
+        }
         cachedExchanges = initial
         recomputeMatches()
         mountUi(activity)
@@ -404,16 +430,30 @@ class TagOverlayController(
         if (detached) return
         val current = runCatching { historyProvider() }.getOrDefault(emptyList())
         val fresh = ArrayList<ProxyExchange>()
+        val freshStreamDeltas = ArrayList<String>()
         for (ex in current) {
             if (seenTriggerIds.add(ex.id)) {
                 fresh.add(ex)
+                lastStreamLogLenById[ex.id] = ex.streamLog.length
+            } else {
+                // Live WebSocket / SSE frames append to ex.streamLog while keeping the same exchange id!
+                val curLen = ex.streamLog.length
+                val prevLen = lastStreamLogLenById[ex.id] ?: 0
+                if (curLen > prevLen) {
+                    val delta = ex.streamLog.substring(prevLen, curLen)
+                    lastStreamLogLenById[ex.id] = curLen
+                    if (delta.isNotBlank()) freshStreamDeltas.add(delta)
+                }
             }
         }
         cachedExchanges = current
 
-        if (fresh.isNotEmpty()) {
-            // Auto reset 1x/R latch on crash marker
-            if (firedThisRound && fresh.any(::isCrashMarker)) {
+        if (fresh.isNotEmpty() || freshStreamDeltas.isNotEmpty()) {
+            // Auto reset 1x/R latch on crash marker (HTTP or live WS frame)
+            val sawCrash = fresh.any(::isCrashMarker) || freshStreamDeltas.any {
+                TriggerTapEngine.extractCrashMultiplierFromPacket(it) >= 1.0 || TriggerTapEngine.isCrashLikeTagText(it)
+            }
+            if (firedThisRound && sawCrash) {
                 firedThisRound = false
             }
             if (watchingRounds) {
@@ -423,10 +463,19 @@ class TagOverlayController(
                     }
                 }
             }
-            // Sub-millisecond match + click trigger path
-            if (armed && clickerPrefs.locked && clickerPrefs.target != null) {
-                for (ex in fresh) {
-                    if (matchAndFire(buildHaystack(ex))) break
+            // Sub-millisecond match + click trigger path (runs on live WS deltas first, then new HTTP exchanges)
+            if (armed) {
+                var triggered = false
+                for (delta in freshStreamDeltas) {
+                    if (matchAndFire(delta)) {
+                        triggered = true
+                        break
+                    }
+                }
+                if (!triggered) {
+                    for (ex in fresh) {
+                        if (matchAndFire(buildHaystack(ex))) break
+                    }
                 }
             }
         }
@@ -874,7 +923,8 @@ class TagOverlayController(
                 gravity = Gravity.CENTER_VERTICAL
                 layoutParams = topMargin(7)
             }
-            val modes = listOf("Contains", "Exact", "Regex")
+            val modes = listOf("Contains", "Exact", "JSON / KV", "Regex")
+            val modeValues = listOf("contains", "exact", "json", "regex")
             val modeSpinner = Spinner(ctx).apply {
                 adapter = ArrayAdapter(ctx, android.R.layout.simple_spinner_dropdown_item, modes).apply {
                     setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
@@ -886,10 +936,21 @@ class TagOverlayController(
             val caseCheck = CheckBox(ctx).apply {
                 text = "Aa"
                 setTextColor(TEXT_SOFT)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
                 typeface = Typeface.MONOSPACE
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    marginStart = dp(6)
+                    marginStart = dp(4)
+                }
+            }
+            val autoArmCheck = CheckBox(ctx).apply {
+                text = "Arm"
+                isChecked = autoArmOnAdd
+                setTextColor(TEXT_SOFT)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+                typeface = Typeface.MONOSPACE
+                setOnCheckedChangeListener { _, checked -> autoArmOnAdd = checked }
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = dp(2)
                 }
             }
             val spacer = View(ctx).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) }
@@ -897,31 +958,60 @@ class TagOverlayController(
                 visibility = View.GONE
                 layoutParams = topMargin(4)
             }
-            val addBtn = crimsonBtn(ctx, "+ ADD TAG") {
-                val pattern = patternInput.text.toString().trim()
-                if (pattern.isEmpty()) return@crimsonBtn
-                val mode = modes[modeSpinner.selectedItemPosition].lowercase(Locale.ROOT)
-                if (mode == "regex" && runCatching { Pattern.compile(pattern) }.isFailure) {
+            val addBtn = crimsonBtn(ctx, if (autoArmOnAdd) "+ ADD & ARM" else "+ ADD TAG") {
+                val raw = patternInput.text.toString().trim()
+                if (raw.isEmpty()) return@crimsonBtn
+                val reqMode = modeValues[modeSpinner.selectedItemPosition]
+                if (reqMode == "regex" && runCatching { Pattern.compile(raw) }.isFailure) {
                     errView.text = "Invalid regular expression."
                     errView.visibility = View.VISIBLE
                     return@crimsonBtn
                 }
-                val label = labelInput.text.toString().trim().ifEmpty { pattern.take(14) }
-                tags.add(0, TagRule("tag-${System.currentTimeMillis()}", label, pattern, mode, caseCheck.isChecked, true))
+                val parts = if (reqMode == "regex") listOf(raw) else TriggerTapEngine.parseTagList(raw)
+                val items = if (parts.isNotEmpty()) parts else listOf(raw)
+                val customLabel = labelInput.text.toString().trim()
+                items.forEachIndexed { idx, item ->
+                    val effMode = TriggerTapEngine.autoDetectMode(item, reqMode)
+                    val label = if (items.size == 1 && customLabel.isNotEmpty()) customLabel
+                    else item.trim('"', '\'', '{', '}').take(16).ifEmpty { "Tag ${idx + 1}" }
+                    tags.add(0, TagRule("tag-${System.currentTimeMillis()}-$idx", label, item, effMode, caseCheck.isChecked, true))
+                }
                 saveTags()
                 recompileRules()
                 recomputeMatches()
+                if (autoArmOnAdd) {
+                    snapshotSeenExchanges()
+                    firedThisRound = false
+                    lastClickAtMs = 0L
+                    armed = true
+                    val joined = items.joinToString(", ")
+                    lastStatusNote = when {
+                        !clickerPrefs.locked || clickerPrefs.target == null ->
+                            false to "Added ${items.size} tag(s) & Armed. Lock a target button first."
+                        TriggerTapEngine.isPostCrashTagPattern(joined) ->
+                            false to "Warning: Post-Crash tag! Round closes before this tag."
+                        else ->
+                            true to "Added & Armed (${items.size}) — instant click ready on match."
+                    }
+                }
                 updateBadgeAndStats()
                 renderActiveTab()
             }
             ctrlRow.addView(modeSpinner)
             ctrlRow.addView(caseCheck)
+            ctrlRow.addView(autoArmCheck)
             ctrlRow.addView(spacer)
             ctrlRow.addView(addBtn)
             addView(ctrlRow)
+            addView(monoText(ctx, "Multi-tag comma list, JSON {\"k\":\"v\"}, KV k=v, JSONPath $.k", 7.8f, TEXT_MUTED).apply {
+                layoutParams = topMargin(4)
+            })
             addView(errView)
         }
         body.addView(formCard)
+
+        // Compact Instant Match-Click Bar inside Tags tab
+        body.addView(buildTagsMatchClickBar(ctx))
 
         // Suggested tags from captured traffic
         val suggestions = buildSuggestions()
@@ -1054,6 +1144,822 @@ class TagOverlayController(
                 body.addView(row)
             }
         }
+
+        // TriggerTap v5.0 Engine panel (Find | Seq | Deep | Dist | Hist | UCMIE)
+        body.addView(buildTriggerTapV5Panel(ctx))
+    }
+
+    private fun buildTagsMatchClickBar(ctx: ProxyActivity): LinearLayout = cardBox(ctx, border = BORDER_RED).apply {
+        layoutParams = topMargin(7)
+        val topRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(monoText(ctx, if (armed) "ARMED ON" else "PAUSED", 8.5f, if (armed) TEXT_EMERALD else TEXT_SOFT, bold = true).apply {
+                setPadding(dp(7), dp(4), dp(7), dp(4))
+                background = roundBg(if (armed) BG_EMERALD_SOFT else 0x66450A0A.toInt(), 5, if (armed) BORDER_EMERALD else BORDER_RED_SOFT, 1)
+                setOnClickListener {
+                    armed = !armed
+                    if (armed) {
+                        snapshotSeenExchanges()
+                        firedThisRound = false
+                        lastClickAtMs = 0L
+                        lastStatusNote = if (clickerPrefs.locked && clickerPrefs.target != null) {
+                            true to "Armed ON — watching live HTTP & WS frames."
+                        } else {
+                            false to "Armed ON — lock a target button to auto-click."
+                        }
+                    } else {
+                        lastStatusNote = null
+                    }
+                    updateBadgeAndStats()
+                    renderActiveTab()
+                }
+            })
+
+            val tgt = clickerPrefs.target
+            val tgtLabel = if (clickerPrefs.locked && tgt != null) "⊕ ${tgt.label}" else "⊕ Pick Target"
+            addView(monoText(ctx, tgtLabel, 8.5f, if (clickerPrefs.locked && tgt != null) TEXT_EMERALD else TEXT_AMBER, bold = true).apply {
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                gravity = Gravity.CENTER
+                setPadding(dp(6), dp(4), dp(6), dp(4))
+                background = roundBg(if (clickerPrefs.locked && tgt != null) BG_EMERALD_SOFT else BG_AMBER_SOFT, 5, if (clickerPrefs.locked && tgt != null) BORDER_EMERALD else BORDER_AMBER, 1)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(5)
+                    marginEnd = dp(5)
+                }
+                setOnClickListener {
+                    if (clickerPrefs.locked && tgt != null) {
+                        activeTab = OverlayTab.AUTO
+                        updateTabBar()
+                        renderActiveTab()
+                    } else {
+                        pinPlacing = false
+                        pinOverlayView?.visibility = View.GONE
+                        pickingView = true
+                        pickerBannerView?.visibility = View.VISIBLE
+                        closePanel()
+                    }
+                }
+            })
+
+            addView(monoText(ctx, if (clickerPrefs.roundOnce) "1×/R" else "∞/R", 8.5f, if (clickerPrefs.roundOnce) Color.WHITE else TEXT_MUTED, bold = true).apply {
+                setPadding(dp(6), dp(4), dp(6), dp(4))
+                background = roundBg(if (clickerPrefs.roundOnce) 0x66DC2626.toInt() else 0x55000000.toInt(), 5, if (clickerPrefs.roundOnce) BORDER_RED_BRIGHT else BORDER_RED_SOFT, 1)
+                setOnClickListener {
+                    clickerPrefs = clickerPrefs.copy(roundOnce = !clickerPrefs.roundOnce)
+                    if (!clickerPrefs.roundOnce) firedThisRound = false
+                    saveClicker()
+                    renderActiveTab()
+                }
+            })
+        }
+        addView(topRow)
+
+        val actRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = topMargin(6)
+            addView(crimsonBtn(ctx, "MATCH NOW") {
+                handleMatchNow()
+                renderActiveTab()
+            }.apply {
+                setPadding(dp(6), dp(5), dp(6), dp(5))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            addView(emeraldBtn(ctx, "MATCH TEST") {
+                runMatchTest()
+                renderActiveTab()
+            }.apply {
+                setPadding(dp(6), dp(5), dp(6), dp(5))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(5)
+                }
+            })
+            val cdBox = styledInput(ctx, "CD").apply {
+                setText(clickerPrefs.cooldownMs.toString())
+                inputType = InputType.TYPE_CLASS_NUMBER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
+                setPadding(dp(5), dp(4), dp(5), dp(4))
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(dp(50), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = dp(5)
+                }
+                addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                    override fun afterTextChanged(s: Editable?) {
+                        val ms = s?.toString()?.toLongOrNull()?.coerceIn(0L, 10000L) ?: return
+                        if (ms != clickerPrefs.cooldownMs) {
+                            clickerPrefs = clickerPrefs.copy(cooldownMs = ms)
+                            saveClicker()
+                        }
+                    }
+                })
+            }
+            addView(cdBox)
+        }
+        addView(actRow)
+
+        val statsLine = "MATCH ${lastMatchMs?.let { "%.1f".format(it) } ?: "--"}  ·  CLK ${lastClickMs?.let { "%.1f".format(it) } ?: "--"}  ·  TOT ${lastLatencyMs?.let { "%.1f".format(it) } ?: "--"}ms  ·  HIT $clickHits"
+        addView(monoText(ctx, statsLine, 8f, TEXT_SOFT, bold = true).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            background = roundBg(0x88000000.toInt(), 5, 0x30EF4444.toInt(), 1)
+            layoutParams = topMargin(5)
+        })
+
+        if (firedThisRound) {
+            addView(darkBtn(ctx, "↺ UNLOCK 1×/R LOCK") {
+                firedThisRound = false
+                lastStatusNote = true to "Round lock cleared."
+                renderActiveTab()
+            }.apply {
+                setPadding(dp(6), dp(4), dp(6), dp(4))
+                layoutParams = topMargin(5)
+            })
+        }
+
+        lastStatusNote?.let { (ok, note) ->
+            addView(monoText(ctx, note, 8.5f, if (ok) TEXT_EMERALD else TEXT_AMBER).apply {
+                setPadding(dp(6), dp(4), dp(6), dp(4))
+                background = roundBg(if (ok) BG_EMERALD_SOFT else BG_AMBER_SOFT, 5, if (ok) BORDER_EMERALD else BORDER_AMBER, 1)
+                layoutParams = topMargin(5)
+            })
+        }
+
+        if (matchClickLog.isNotEmpty()) {
+            val logBox = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(6), dp(4), dp(6), dp(4))
+                background = roundBg(0x88000000.toInt(), 5, 0x30EF4444.toInt(), 1)
+                layoutParams = topMargin(5)
+                matchClickLog.take(6).forEach { entry ->
+                    val statusCol = when (entry.status) {
+                        "CLICKED" -> TEXT_EMERALD
+                        "NO_TARGET", "CD", "1x/R" -> TEXT_AMBER
+                        else -> TEXT_SOFT
+                    }
+                    addView(LinearLayout(ctx).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        addView(monoText(ctx, "${entry.time} ", 7.5f, TEXT_MUTED))
+                        addView(monoText(ctx, entry.tag, 7.8f, TEXT_PRIMARY, bold = true).apply {
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                        })
+                        val lat = entry.latencyMs?.let { " %.1fms".format(it) } ?: ""
+                        addView(monoText(ctx, "${entry.status}$lat", 7.5f, statusCol, bold = true))
+                    })
+                }
+            }
+            addView(logBox)
+        }
+    }
+
+    private fun buildTriggerTapV5Panel(ctx: ProxyActivity): LinearLayout = cardBox(ctx, border = BORDER_RED_SOFT).apply {
+        layoutParams = topMargin(9)
+        val head = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(monoText(ctx, "TRIGGERTAP V5.0 ENGINE", 9f, TEXT_SOFT, bold = true).apply {
+                letterSpacing = 0.12f
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            addView(monoText(ctx, if (v5Panel != null) "OPEN" else "MIN", 8f, TEXT_MUTED, bold = true).apply {
+                setPadding(dp(6), dp(2), dp(6), dp(2))
+                background = roundBg(0x66450A0A.toInt(), 4, BORDER_RED_SOFT, 1)
+            })
+        }
+        addView(head)
+
+        val tabs = listOf(
+            "find" to "FIND",
+            "seq" to "SEQ",
+            "deep" to "DEEP",
+            "dist" to "DIST",
+            "hist" to "HIST",
+            "ucmie" to "UCMIE",
+        )
+        val tabRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = topMargin(6)
+            tabs.forEachIndexed { idx, (id, lbl) ->
+                val active = v5Panel == id
+                addView(monoText(ctx, lbl, 7.8f, if (active) Color.WHITE else TEXT_MUTED, bold = true).apply {
+                    gravity = Gravity.CENTER
+                    setPadding(dp(2), dp(5), dp(2), dp(5))
+                    background = roundBg(if (active) 0xCC991B1B.toInt() else 0x66000000.toInt(), 6, if (active) BORDER_RED_BRIGHT else 0x30EF4444.toInt(), 1)
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (idx > 0) marginStart = dp(3)
+                    }
+                    setOnClickListener {
+                        v5Panel = if (v5Panel == id) null else id
+                        renderActiveTab()
+                    }
+                })
+            }
+        }
+        addView(tabRow)
+
+        val activePanel = v5Panel ?: return@apply
+        val seqReport by lazy { TriggerTapEngine.buildPreCrashSequenceReport(cachedExchanges, seqLookbackMs) }
+        val mults by lazy { TriggerTapEngine.extractAllCrashMultipliers(cachedExchanges) }
+
+        when (activePanel) {
+            "find" -> {
+                val all = TriggerTapEngine.discoverLiveTags(cachedExchanges)
+                val visible = all.filter {
+                    when (findFilter) {
+                        "once" -> it.oncePerRound
+                        "json" -> it.mode == "json" || it.cat in setOf("FULL-WS", "JSON-SMS", "STATE", "FLAG")
+                        "wsapi" -> it.cat in setOf("FULL-WS", "JSON-SMS", "API-SIG", "EVENT")
+                        else -> true
+                    }
+                }
+                val fRow = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = topMargin(6)
+                    listOf("all" to "ALL ${all.size}", "once" to "1×/R", "json" to "JSON", "wsapi" to "WS/API").forEach { (fid, flbl) ->
+                        val sel = findFilter == fid
+                        addView(monoText(ctx, flbl, 7.8f, if (sel) Color.WHITE else TEXT_MUTED, bold = true).apply {
+                            setPadding(dp(6), dp(3), dp(6), dp(3))
+                            background = roundBg(if (sel) 0x88DC2626.toInt() else 0x55000000.toInt(), 4, if (sel) BORDER_RED_BRIGHT else BORDER_RED_SOFT, 1)
+                            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                marginEnd = dp(4)
+                            }
+                            setOnClickListener {
+                                findFilter = fid
+                                renderActiveTab()
+                            }
+                        })
+                    }
+                }
+                addView(fRow)
+                if (visible.isEmpty()) {
+                    addView(monoText(ctx, "No discovered tags yet. Browse/capture traffic first.", 8.5f, TEXT_MUTED).apply {
+                        gravity = Gravity.CENTER
+                        layoutParams = topMargin(8)
+                    })
+                } else {
+                    visible.take(20).forEach { item ->
+                        addView(LinearLayout(ctx).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            setPadding(dp(7), dp(5), dp(6), dp(5))
+                            background = roundBg(0x66000000.toInt(), 7, if (item.oncePerRound && !item.isPostCrash) BORDER_EMERALD else BORDER_RED_SOFT, 1)
+                            layoutParams = topMargin(5)
+                            addView(LinearLayout(ctx).apply {
+                                orientation = LinearLayout.VERTICAL
+                                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                                val flags = buildString {
+                                    append("[${item.cat}]")
+                                    if (item.oncePerRound) append(" 1×/R")
+                                    if (item.isPostCrash) append(" POST")
+                                }
+                                addView(monoText(ctx, flags, 7.5f, if (item.oncePerRound && !item.isPostCrash) TEXT_EMERALD else TEXT_SOFT, bold = true))
+                                addView(monoText(ctx, item.tag, 9f, TEXT_PRIMARY, bold = true).apply {
+                                    maxLines = 1
+                                    ellipsize = TextUtils.TruncateAt.END
+                                })
+                                val meta = "${item.hits} hit · ${item.roundsHit}/${item.totalRounds}R · sc ${item.score}${item.lastDeltaMs?.let { " · -${it}ms" } ?: ""}"
+                                addView(monoText(ctx, meta, 7.5f, TEXT_MUTED))
+                            })
+                            addView(LinearLayout(ctx).apply {
+                                orientation = LinearLayout.VERTICAL
+                                addView(crimsonBtn(ctx, "Use+Arm") {
+                                    applyPatternRule(item.tag, item.mode, true)
+                                    renderActiveTab()
+                                }.apply { setPadding(dp(6), dp(3), dp(6), dp(3)) })
+                                val b2 = LinearLayout(ctx).apply {
+                                    orientation = LinearLayout.HORIZONTAL
+                                    layoutParams = topMargin(3)
+                                    addView(darkBtn(ctx, "+Add") {
+                                        applyPatternRule(item.tag, item.mode, false)
+                                        renderActiveTab()
+                                    }.apply { setPadding(dp(5), dp(2), dp(5), dp(2)) })
+                                    addView(darkBtn(ctx, "Cp") {
+                                        copyText(ctx, item.tag)
+                                    }.apply {
+                                        setPadding(dp(5), dp(2), dp(5), dp(2))
+                                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                            marginStart = dp(3)
+                                        }
+                                    })
+                                }
+                                addView(b2)
+                            })
+                        })
+                    }
+                }
+            }
+
+            "seq" -> {
+                val lbRow = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutParams = topMargin(6)
+                    addView(monoText(ctx, "Lookback", 8f, TEXT_MUTED).apply {
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    })
+                    listOf(500L to "0.5s", 1500L to "1.5s", 3500L to "3.5s", 10000L to "10s").forEach { (ms, lbl) ->
+                        val sel = seqLookbackMs == ms
+                        addView(monoText(ctx, lbl, 7.8f, if (sel) Color.WHITE else TEXT_MUTED, bold = true).apply {
+                            setPadding(dp(6), dp(3), dp(6), dp(3))
+                            background = roundBg(if (sel) 0x88DC2626.toInt() else 0x55000000.toInt(), 4, BORDER_RED_SOFT, 1)
+                            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                marginStart = dp(3)
+                            }
+                            setOnClickListener {
+                                seqLookbackMs = ms
+                                renderActiveTab()
+                            }
+                        })
+                    }
+                }
+                addView(lbRow)
+
+                val catScroll = HorizontalScrollView(ctx).apply {
+                    isHorizontalScrollBarEnabled = false
+                    layoutParams = topMargin(5)
+                }
+                val catRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+                TriggerTapEngine.NetAssetCategory.entries.forEach { cat ->
+                    val on = cat in seqEnabledCats
+                    val cnt = seqReport.categoryCounts[cat] ?: 0
+                    catRow.addView(monoText(ctx, "${cat.label} $cnt", 7.8f, if (on) TEXT_PRIMARY else TEXT_MUTED).apply {
+                        setPadding(dp(6), dp(3), dp(6), dp(3))
+                        background = roundBg(if (on) 0x557F1D1D.toInt() else 0x44000000.toInt(), 4, if (on) BORDER_RED_SOFT else 0x20EF4444.toInt(), 1)
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            marginEnd = dp(4)
+                        }
+                        setOnClickListener {
+                            if (!seqEnabledCats.remove(cat)) seqEnabledCats.add(cat)
+                            renderActiveTab()
+                        }
+                    })
+                }
+                catScroll.addView(catRow)
+                addView(catScroll)
+
+                seqReport.topAssets.filter { it.netCat in seqEnabledCats }.take(5).forEach { asset ->
+                    addView(LinearLayout(ctx).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(7), dp(4), dp(6), dp(4))
+                        background = roundBg(0x66000000.toInt(), 6, BORDER_RED_SOFT, 1)
+                        layoutParams = topMargin(4)
+                        addView(LinearLayout(ctx).apply {
+                            orientation = LinearLayout.VERTICAL
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                            addView(monoText(ctx, "[${asset.netCat.label}] ${asset.fileName}", 8.5f, TEXT_PRIMARY, bold = true).apply {
+                                maxLines = 1
+                                ellipsize = TextUtils.TruncateAt.END
+                            })
+                            addView(monoText(ctx, "${asset.hitPct}% (${asset.crashHits}/${asset.totalCrashes}) · -${asset.avgDeltaMs}ms · ±${asset.jitterMs}ms", 7.5f, TEXT_MUTED))
+                        })
+                        addView(crimsonBtn(ctx, "+Use") {
+                            applyPatternRule(asset.candidateTag, "contains", true)
+                            renderActiveTab()
+                        }.apply { setPadding(dp(6), dp(3), dp(6), dp(3)) })
+                    })
+                }
+
+                seqReport.chains.forEach { ch ->
+                    addView(monoText(ctx, "${ch.chain}  (x${ch.count} · -${ch.avgEndDeltaMs}ms)", 7.8f, TEXT_SOFT).apply {
+                        setPadding(dp(6), dp(4), dp(6), dp(4))
+                        background = roundBg(0x55000000.toInt(), 5, 0x30EF4444.toInt(), 1)
+                        layoutParams = topMargin(4)
+                    })
+                }
+
+                if (seqReport.sequences.isEmpty()) {
+                    addView(monoText(ctx, "No crash sequences detected yet.", 8.5f, TEXT_MUTED).apply {
+                        gravity = Gravity.CENTER
+                        layoutParams = topMargin(6)
+                    })
+                } else {
+                    seqReport.sequences.take(3).forEach { seq ->
+                        addView(LinearLayout(ctx).apply {
+                            orientation = LinearLayout.VERTICAL
+                            setPadding(dp(6), dp(5), dp(6), dp(5))
+                            background = roundBg(0x77000000.toInt(), 6, BORDER_RED_SOFT, 1)
+                            layoutParams = topMargin(5)
+                            val mTxt = if (seq.crashMult > 0) " ${"%.2f".format(seq.crashMult)}x" else ""
+                            addView(monoText(ctx, "CRASH$mTxt  ·  ${seq.crashTime}", 8f, TEXT_SOFT, bold = true))
+                            seq.items.filter { it.netCat in seqEnabledCats }.takeLast(6).forEachIndexed { idx, it ->
+                                addView(LinearLayout(ctx).apply {
+                                    orientation = LinearLayout.HORIZONTAL
+                                    gravity = Gravity.CENTER_VERTICAL
+                                    layoutParams = topMargin(2)
+                                    addView(monoText(ctx, "#${idx + 1} [${it.netCat.label}] ${it.fileName} ", 7.6f, TEXT_PRIMARY).apply {
+                                        maxLines = 1
+                                        ellipsize = TextUtils.TruncateAt.END
+                                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                                    })
+                                    addView(monoText(ctx, "-${it.deltaBeforeCrashMs}ms ", 7.5f, TEXT_MUTED))
+                                    addView(darkBtn(ctx, "+Use") {
+                                        applyPatternRule(it.tagHint.ifEmpty { it.cleanPath }, "contains", true)
+                                        renderActiveTab()
+                                    }.apply { setPadding(dp(4), dp(1), dp(4), dp(1)) })
+                                })
+                            }
+                        })
+                    }
+                }
+            }
+
+            "deep" -> {
+                val cands = TriggerTapEngine.runDeepMultiSourceScan(cachedExchanges, seqReport)
+                if (cands.isEmpty()) {
+                    addView(monoText(ctx, "No multi-source tag candidates yet.", 8.5f, TEXT_MUTED).apply {
+                        gravity = Gravity.CENTER
+                        layoutParams = topMargin(8)
+                    })
+                } else {
+                    cands.take(15).forEach { cand ->
+                        addView(LinearLayout(ctx).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            setPadding(dp(7), dp(5), dp(6), dp(5))
+                            background = roundBg(0x66000000.toInt(), 6, BORDER_RED_SOFT, 1)
+                            layoutParams = topMargin(4)
+                            addView(LinearLayout(ctx).apply {
+                                orientation = LinearLayout.VERTICAL
+                                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                                addView(monoText(ctx, cand.tag, 8.8f, TEXT_PRIMARY, bold = true).apply {
+                                    maxLines = 1
+                                    ellipsize = TextUtils.TruncateAt.END
+                                })
+                                val info = "[${cand.sources.joinToString(",")}] · sc ${cand.score}" +
+                                    (if (cand.hitPct > 0) " · ${cand.hitPct}%" else "") +
+                                    (cand.avgDeltaMs?.let { " · -${it}ms" } ?: "")
+                                addView(monoText(ctx, info, 7.5f, TEXT_MUTED))
+                            })
+                            addView(crimsonBtn(ctx, "Use") {
+                                applyPatternRule(cand.tag, "contains", true)
+                                renderActiveTab()
+                            }.apply { setPadding(dp(6), dp(3), dp(6), dp(3)) })
+                            addView(darkBtn(ctx, "+Add") {
+                                applyPatternRule(cand.tag, "contains", false)
+                                renderActiveTab()
+                            }.apply {
+                                setPadding(dp(5), dp(3), dp(5), dp(3))
+                                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                    marginStart = dp(3)
+                                }
+                            })
+                        })
+                    }
+                }
+            }
+
+            "dist" -> {
+                val stats = TriggerTapEngine.computeCrashRangeDistribution(mults)
+                val kpis = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = topMargin(6)
+                    addView(metricTile(ctx, "TOTAL", stats.total.toString()))
+                    addView(metricTile(ctx, "AVG", "${stats.avg}x").apply { (layoutParams as LinearLayout.LayoutParams).marginStart = dp(4) })
+                    addView(metricTile(ctx, "MED", "${stats.median}x").apply { (layoutParams as LinearLayout.LayoutParams).marginStart = dp(4) })
+                    addView(metricTile(ctx, "2X+", "${stats.above2xPct}%").apply { (layoutParams as LinearLayout.LayoutParams).marginStart = dp(4) })
+                }
+                addView(kpis)
+                stats.buckets.forEach { bk ->
+                    addView(LinearLayout(ctx).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = topMargin(6)
+                        addView(LinearLayout(ctx).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            addView(monoText(ctx, bk.label, 8f, TEXT_SOFT).apply {
+                                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                            })
+                            addView(monoText(ctx, "${bk.count} (${bk.pct}%)", 8f, TEXT_MUTED))
+                        })
+                        val track = LinearLayout(ctx).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            background = roundBg(0x66000000.toInt(), 3)
+                            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(6)).apply { topMargin = dp(2) }
+                            val fillW = (if (bk.count > 0) max(2, bk.pct) else 0).toFloat()
+                            val restW = (100f - fillW).coerceAtLeast(0f)
+                            if (fillW > 0f) {
+                                addView(View(ctx).apply {
+                                    background = roundBg(bk.color, 3)
+                                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, fillW)
+                                })
+                            }
+                            if (restW > 0f) {
+                                addView(View(ctx).apply {
+                                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, restW)
+                                })
+                            }
+                        }
+                        addView(track)
+                    })
+                }
+            }
+
+            "hist" -> {
+                val cfgRow = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutParams = topMargin(6)
+                    addView(monoText(ctx, "MinR:", 8f, TEXT_MUTED))
+                    addView(styledInput(ctx, "1").apply {
+                        setText(histMinSamples.toString())
+                        inputType = InputType.TYPE_CLASS_NUMBER
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
+                        layoutParams = LinearLayout.LayoutParams(dp(42), ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(3) }
+                        addTextChangedListener(object : TextWatcher {
+                            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                            override fun afterTextChanged(s: Editable?) {
+                                histMinSamples = (s?.toString()?.toIntOrNull() ?: 1).coerceIn(1, 20)
+                            }
+                        })
+                    })
+                    addView(monoText(ctx, "Conf%:", 8f, TEXT_MUTED).apply { setPadding(dp(8), 0, 0, 0) })
+                    addView(styledInput(ctx, "10").apply {
+                        setText(histMinConf.toString())
+                        inputType = InputType.TYPE_CLASS_NUMBER
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
+                        layoutParams = LinearLayout.LayoutParams(dp(46), ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(3) }
+                        addTextChangedListener(object : TextWatcher {
+                            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                            override fun afterTextChanged(s: Editable?) {
+                                histMinConf = (s?.toString()?.toIntOrNull() ?: 10).coerceIn(0, 100)
+                            }
+                        })
+                    })
+                    addView(View(ctx).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
+                    addView(darkBtn(ctx, "Apply") { renderActiveTab() }.apply { setPadding(dp(6), dp(3), dp(6), dp(3)) })
+                }
+                addView(cfgRow)
+
+                val preds = TriggerTapEngine.computeHistoricalTagPredictions(seqReport, histMinSamples, histMinConf)
+                if (preds.isEmpty()) {
+                    addView(monoText(ctx, "No historical predictions match thresholds yet.", 8.5f, TEXT_MUTED).apply {
+                        gravity = Gravity.CENTER
+                        layoutParams = topMargin(6)
+                    })
+                } else {
+                    preds.take(10).forEach { p ->
+                        addView(LinearLayout(ctx).apply {
+                            orientation = LinearLayout.VERTICAL
+                            setPadding(dp(7), dp(5), dp(6), dp(5))
+                            background = roundBg(0x66000000.toInt(), 6, BORDER_RED_SOFT, 1)
+                            layoutParams = topMargin(4)
+                            addView(LinearLayout(ctx).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                addView(monoText(ctx, p.tag, 8.8f, TEXT_PRIMARY, bold = true).apply {
+                                    maxLines = 1
+                                    ellipsize = TextUtils.TruncateAt.END
+                                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                                })
+                                addView(monoText(ctx, "${p.confidence}%", 8f, TEXT_SOFT, bold = true))
+                            })
+                            addView(LinearLayout(ctx).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                gravity = Gravity.CENTER_VERTICAL
+                                layoutParams = topMargin(2)
+                                val varTxt = if (p.isVariableTiming) " · VAR p10:${p.p10OffsetMs}" else ""
+                                addView(monoText(ctx, "n=${p.samples} · -${p.predOffsetMs}ms · ±${p.jitterMs}ms$varTxt", 7.5f, TEXT_MUTED).apply {
+                                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                                })
+                                addView(crimsonBtn(ctx, "Use") {
+                                    applyPatternRule(p.tag, "contains", true)
+                                    renderActiveTab()
+                                }.apply { setPadding(dp(5), dp(2), dp(5), dp(2)) })
+                                addView(darkBtn(ctx, "+Add") {
+                                    applyPatternRule(p.tag, "contains", false)
+                                    renderActiveTab()
+                                }.apply {
+                                    setPadding(dp(4), dp(2), dp(4), dp(2))
+                                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(3) }
+                                })
+                            })
+                        })
+                    }
+                }
+
+                // Content / Payload Tag Analyzer
+                addView(divider(ctx, 0x30EF4444.toInt()).apply {
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, max(1, dp(1) / 2)).apply { topMargin = dp(8) }
+                })
+                val caHead = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutParams = topMargin(6)
+                    addView(monoText(ctx, "CONTENT TAG ANALYZER", 8.2f, TEXT_SOFT, bold = true).apply {
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    })
+                    addView(darkBtn(ctx, "Load Last") {
+                        val latest = cachedExchanges.firstOrNull() ?: return@darkBtn
+                        val raw = TriggerTapEngine.bodyTextOf(latest, 4000).ifBlank { "${latest.method} ${TriggerTapEngine.pathOf(latest)}" }
+                        contentAnalyzeInput = TriggerTapEngine.prettyJsonIfPossible(raw)
+                        renderActiveTab()
+                    }.apply { setPadding(dp(6), dp(2), dp(6), dp(2)) })
+                }
+                addView(caHead)
+                val caInput = EditText(ctx).apply {
+                    hint = "Paste WS / API JSON payload..."
+                    setHintTextColor(0x75FCA5A5.toInt())
+                    setTextColor(TEXT_PRIMARY)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
+                    typeface = Typeface.MONOSPACE
+                    minLines = 2
+                    maxLines = 4
+                    setText(contentAnalyzeInput)
+                    setPadding(dp(7), dp(5), dp(7), dp(5))
+                    background = roundBg(BG_INPUT, 6, BORDER_RED_SOFT, 1)
+                    layoutParams = topMargin(4)
+                    addTextChangedListener(object : TextWatcher {
+                        override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                        override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                            contentAnalyzeInput = s?.toString().orEmpty()
+                        }
+                        override fun afterTextChanged(s: Editable?) {}
+                    })
+                }
+                addView(caInput)
+                addView(darkBtn(ctx, "ANALYZE PAYLOAD") { renderActiveTab() }.apply {
+                    setPadding(dp(6), dp(4), dp(6), dp(4))
+                    layoutParams = topMargin(4)
+                })
+                val caSugs = TriggerTapEngine.suggestTagsForContent(contentAnalyzeInput, tags.map { it.pattern })
+                caSugs.forEach { s ->
+                    addView(LinearLayout(ctx).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(6), dp(4), dp(6), dp(4))
+                        background = roundBg(0x66000000.toInt(), 5, BORDER_RED_SOFT, 1)
+                        layoutParams = topMargin(4)
+                        addView(LinearLayout(ctx).apply {
+                            orientation = LinearLayout.VERTICAL
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                            addView(monoText(ctx, s.tag, 8.5f, TEXT_PRIMARY, bold = true).apply {
+                                maxLines = 1
+                                ellipsize = TextUtils.TruncateAt.END
+                            })
+                            addView(monoText(ctx, "${s.reason} · sc ${s.score}${if (s.alreadyActive) " · ACTIVE" else ""}", 7.5f, TEXT_MUTED))
+                        })
+                        addView(crimsonBtn(ctx, "Use") {
+                            applyPatternRule(s.tag, "contains", true)
+                            renderActiveTab()
+                        }.apply { setPadding(dp(5), dp(2), dp(5), dp(2)) })
+                    })
+                }
+            }
+
+            "ucmie" -> {
+                val snap = TriggerTapEngine.evaluateUcmieSnapshot(cachedExchanges, mults, ucmieDisabledIds)
+                addView(LinearLayout(ctx).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(8), dp(6), dp(8), dp(6))
+                    background = roundBg(0x45450A0A.toInt(), 7, BORDER_RED_SOFT, 1)
+                    layoutParams = topMargin(6)
+                    addView(LinearLayout(ctx).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        addView(monoText(ctx, snap.signal, 10f, TEXT_PRIMARY, bold = true).apply {
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                        })
+                        addView(monoText(ctx, "${snap.activeModules}/20 ON", 8.5f, TEXT_SOFT, bold = true))
+                    })
+                    addView(monoText(ctx, "Conf ${snap.confidence}% · Rel ${snap.reliability}% · Src ${snap.indepSources} · R ${snap.roundsCount}", 7.8f, TEXT_MUTED))
+                })
+
+                val r1 = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = topMargin(5)
+                    addView(metricTile(ctx, "EMA5/13", "${snap.ema5}/${snap.ema13}"))
+                    addView(metricTile(ctx, "RSI7/SUP", "${snap.rsi7}/${snap.support}x").apply { (layoutParams as LinearLayout.LayoutParams).marginStart = dp(4) })
+                    addView(metricTile(ctx, "WILSON 2X", "${snap.wilsonPct}%").apply { (layoutParams as LinearLayout.LayoutParams).marginStart = dp(4) })
+                }
+                val r2 = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = topMargin(4)
+                    addView(metricTile(ctx, "CHI2", "${snap.chi2}${if (snap.chi2Passed) " ✓" else "" }"))
+                    addView(metricTile(ctx, "RUNS Z", "${snap.runsZ}${if (snap.runsPassed) " ✓" else "" }").apply { (layoutParams as LinearLayout.LayoutParams).marginStart = dp(4) })
+                    addView(metricTile(ctx, "EVENTS", snap.eventsCount.toString()).apply { (layoutParams as LinearLayout.LayoutParams).marginStart = dp(4) })
+                }
+                addView(r1)
+                addView(r2)
+
+                snap.modules.chunked(2).forEach { pair ->
+                    addView(LinearLayout(ctx).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        layoutParams = topMargin(4)
+                        pair.forEachIndexed { idx, mod ->
+                            addView(LinearLayout(ctx).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                gravity = Gravity.CENTER_VERTICAL
+                                setPadding(dp(6), dp(4), dp(6), dp(4))
+                                background = roundBg(if (mod.enabled) 0x45450A0A.toInt() else 0x55000000.toInt(), 5, if (mod.enabled) BORDER_RED_SOFT else 0x20EF4444.toInt(), 1)
+                                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                    if (idx > 0) marginStart = dp(4)
+                                }
+                                addView(monoText(ctx, mod.code, 7.6f, if (mod.enabled) TEXT_PRIMARY else TEXT_MUTED, bold = mod.enabled).apply {
+                                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                                })
+                                addView(monoText(ctx, if (mod.enabled) mod.score.toString() else "OFF", 7.4f, if (mod.enabled) TEXT_SOFT else TEXT_MUTED))
+                                setOnClickListener {
+                                    if (!ucmieDisabledIds.remove(mod.id)) ucmieDisabledIds.add(mod.id)
+                                    renderActiveTab()
+                                }
+                            })
+                        }
+                    })
+                }
+            }
+        }
+    }
+
+    private fun snapshotSeenExchanges() {
+        seenTriggerIds.clear()
+        lastStreamLogLenById.clear()
+        cachedExchanges.forEach {
+            seenTriggerIds.add(it.id)
+            lastStreamLogLenById[it.id] = it.streamLog.length
+        }
+    }
+
+    private fun pushMatchClickLog(tag: String, status: String, detail: String, latencyMs: Double? = null) {
+        val now = java.text.SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(java.util.Date())
+        matchClickLog.add(0, MatchClickLogEntry(now, tag.take(20), status, detail.take(64), latencyMs))
+        while (matchClickLog.size > 8) matchClickLog.removeAt(matchClickLog.size - 1)
+    }
+
+    private fun applyPatternRule(pattern: String, requestedMode: String, setAsTrigger: Boolean) {
+        val clean = pattern.trim()
+        if (clean.isEmpty()) return
+        val effMode = TriggerTapEngine.autoDetectMode(clean, requestedMode)
+        val existingIdx = tags.indexOfFirst { it.pattern.equals(clean, ignoreCase = true) }
+        val chosenId = if (existingIdx >= 0) {
+            tags[existingIdx] = tags[existingIdx].copy(enabled = true, mode = effMode)
+            tags[existingIdx].id
+        } else {
+            val nid = "tag-${System.currentTimeMillis()}-${(Math.random() * 999).toInt()}"
+            val label = clean.trim('"', '\'', '{', '}').take(16).ifEmpty { "Tag" }
+            tags.add(0, TagRule(nid, label, clean, effMode, false, true))
+            nid
+        }
+        saveTags()
+        recompileRules()
+        recomputeMatches()
+        if (setAsTrigger) {
+            clickerPrefs = clickerPrefs.copy(triggerTagId = chosenId)
+            saveClicker()
+            if (autoArmOnAdd) {
+                snapshotSeenExchanges()
+                firedThisRound = false
+                lastClickAtMs = 0L
+                armed = true
+                lastStatusNote = if (clickerPrefs.locked && clickerPrefs.target != null) {
+                    true to "Active & Armed \"${clean.take(20)}\" — instant click on match."
+                } else {
+                    false to "Armed \"${clean.take(20)}\" — lock a target button first."
+                }
+            }
+        }
+        updateBadgeAndStats()
+    }
+
+    private fun handleMatchNow() {
+        recompileRules()
+        val rules = if (clickerPrefs.triggerTagId.isNotBlank()) {
+            compiledRules.filter { it.id == clickerPrefs.triggerTagId }
+        } else compiledRules
+        if (rules.isEmpty()) {
+            lastStatusNote = false to "Add and enable at least one Tag rule first."
+            return
+        }
+        if (cachedExchanges.isEmpty()) {
+            lastStatusNote = false to "No captured traffic yet. Capture traffic or run Match Test."
+            pushMatchClickLog("SCAN", "NO_MATCH", "No traffic")
+            return
+        }
+        for (ex in cachedExchanges) {
+            val hay = buildHaystack(ex)
+            val low = hay.lowercase(Locale.ROOT)
+            val t0 = System.nanoTime()
+            val hit = rules.firstOrNull { testCompiled(it, hay, low) }
+            if (hit != null) {
+                val mMs = max(0.01, (System.nanoTime() - t0) / 1_000_000.0)
+                lastMatchMs = mMs
+                if (!clickerPrefs.locked || clickerPrefs.target == null) {
+                    lastTriggeredLabel = hit.label
+                    lastStatusNote = false to "Matched \"${hit.label}\" — lock a target button to click."
+                    pushMatchClickLog(hit.label, "NO_TARGET", "Matched ${pathOf(ex)}", mMs)
+                    return
+                }
+                fireLockedClick(hit.label, t0, mMs)
+                return
+            }
+        }
+        lastStatusNote = false to "No captured exchange matched active tag(s)."
+        pushMatchClickLog("SCAN", "NO_MATCH", "Checked ${cachedExchanges.size} item(s)")
     }
 
     // ==================== FILES TAB ====================
@@ -1306,8 +2212,8 @@ class TagOverlayController(
                     setOnClickListener {
                         armed = !armed
                         if (armed) {
-                            seenTriggerIds.clear()
-                            cachedExchanges.forEach { seenTriggerIds.add(it.id) }
+                            snapshotSeenExchanges()
+                            lastClickAtMs = 0L
                             firedThisRound = false
                             lastStatusNote = if (clickerPrefs.locked && clickerPrefs.target != null) {
                                 true to "Armed ON — watching live captures."
@@ -1959,11 +2865,8 @@ class TagOverlayController(
     }
 
     // ==================== <1ms CLICKER ENGINE ====================
-    private fun matchAndFire(haystack: String): Boolean {
-        if (!armed || !clickerPrefs.locked || clickerPrefs.target == null) return false
-        if (clickerPrefs.roundOnce && firedThisRound) return false
-        val now = SystemClock.elapsedRealtime()
-        if (now - lastClickAtMs < clickerPrefs.cooldownMs) return false
+    private fun matchAndFire(haystack: String, allowBypassLocks: Boolean = false): Boolean {
+        if (!allowBypassLocks && !armed) return false
 
         val rules = if (clickerPrefs.triggerTagId.isNotBlank()) {
             compiledRules.filter { it.id == clickerPrefs.triggerTagId }
@@ -1974,8 +2877,25 @@ class TagOverlayController(
         val lower = haystack.lowercase(Locale.ROOT)
         for (rule in rules) {
             if (testCompiled(rule, haystack, lower)) {
-                val ok = fireLockedClick(rule.label, t0)
-                if (ok && clickerPrefs.roundOnce) {
+                val mMs = max(0.01, (System.nanoTime() - t0) / 1_000_000.0)
+                lastMatchMs = mMs
+                if (!clickerPrefs.locked || clickerPrefs.target == null) {
+                    lastTriggeredLabel = rule.label
+                    lastStatusNote = false to "Tag \"${rule.label}\" matched! Lock a target button to click."
+                    pushMatchClickLog(rule.label, "NO_TARGET", "Lock target button", mMs)
+                    return false
+                }
+                if (!allowBypassLocks && clickerPrefs.roundOnce && firedThisRound) {
+                    pushMatchClickLog(rule.label, "1x/R", "Blocked by 1×/R lock", mMs)
+                    return false
+                }
+                val now = SystemClock.elapsedRealtime()
+                if (!allowBypassLocks && now - lastClickAtMs < clickerPrefs.cooldownMs) {
+                    pushMatchClickLog(rule.label, "CD", "Cooldown ${clickerPrefs.cooldownMs}ms", mMs)
+                    return false
+                }
+                val ok = fireLockedClick(rule.label, t0, mMs)
+                if (ok && !allowBypassLocks && clickerPrefs.roundOnce) {
                     firedThisRound = true
                 }
                 return ok
@@ -1985,11 +2905,7 @@ class TagOverlayController(
     }
 
     private fun runMatchTest() {
-        val tgt = clickerPrefs.target
-        if (!clickerPrefs.locked || tgt == null) {
-            lastStatusNote = false to "Lock a target button first before Match Test."
-            return
-        }
+        recompileRules()
         val rule = if (clickerPrefs.triggerTagId.isNotBlank()) {
             tags.firstOrNull { it.id == clickerPrefs.triggerTagId && it.enabled }
         } else tags.firstOrNull { it.enabled }
@@ -1997,25 +2913,24 @@ class TagOverlayController(
             lastStatusNote = false to "Enable at least one Tag rule first."
             return
         }
-        val prevArmed = armed
-        val prevFired = firedThisRound
-        val prevLast = lastClickAtMs
-        armed = true
-        firedThisRound = false
-        lastClickAtMs = 0L
-        val sample = if (rule.mode == "regex") rule.pattern.replace("\\b", "").replace("^", "").replace("$", "") else "MATCH_TEST ${rule.pattern}"
-        val ok = matchAndFire(sample)
-        armed = prevArmed
-        firedThisRound = prevFired
-        lastClickAtMs = prevLast
+        val tgt = clickerPrefs.target
+        if (!clickerPrefs.locked || tgt == null) {
+            lastStatusNote = false to "Lock a target button first before Match Test."
+            pushMatchClickLog(rule.label, "NO_TARGET", "Lock target for test")
+            return
+        }
+        val sample = TriggerTapEngine.buildSyntheticMatchPayload(rule.pattern, rule.mode)
+        val ok = matchAndFire(sample, allowBypassLocks = true)
         if (!ok) lastStatusNote = false to "Rule \"${rule.label}\" did not match synthetic test."
     }
 
-    private fun fireLockedClick(label: String, startNano: Long = System.nanoTime()): Boolean {
+    private fun fireLockedClick(label: String, startNano: Long = System.nanoTime(), matchDurationMs: Double? = null): Boolean {
         val tgt = clickerPrefs.target ?: run {
             lastStatusNote = false to "No target button locked."
+            pushMatchClickLog(label, "NO_TARGET", "No target locked")
             return false
         }
+        val c0 = System.nanoTime()
         val hitView = lockedViewRef?.get()?.takeIf { it.isAttachedToWindow && it.isShown }
             ?: findClickableAt(root, tgt.x, tgt.y)?.also { lockedViewRef = WeakReference(it) }
 
@@ -2026,9 +2941,6 @@ class TagOverlayController(
                 val rootLoc = IntArray(2)
                 root.getLocationOnScreen(rootLoc)
                 val now = SystemClock.uptimeMillis()
-                val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, tgt.x, tgt.y, 0)
-                val up = MotionEvent.obtain(now, now + 4L, MotionEvent.ACTION_UP, tgt.x, tgt.y, 0)
-                // Dispatch directly to root excluding overlay layer
                 val target = findNonOverlayChild(tgt.x, tgt.y)
                 if (target != null) {
                     val cLoc = IntArray(2)
@@ -2042,22 +2954,25 @@ class TagOverlayController(
                     cd.recycle()
                     cu.recycle()
                 }
-                down.recycle()
-                up.recycle()
                 true
             }
         }.getOrDefault(false)
 
-        val ms = max(0.01, (System.nanoTime() - startNano) / 1_000_000.0)
+        val clkMs = max(0.01, (System.nanoTime() - c0) / 1_000_000.0)
+        val totMs = max(0.01, (System.nanoTime() - startNano) / 1_000_000.0)
         if (!dispatchOk) {
             lastStatusNote = false to "Unable to click target on current screen."
+            pushMatchClickLog(label, "BLOCKED", "Dispatch failed", totMs)
             return false
         }
         lastClickAtMs = SystemClock.elapsedRealtime()
-        lastLatencyMs = ms
+        if (matchDurationMs != null) lastMatchMs = matchDurationMs
+        lastClickMs = clkMs
+        lastLatencyMs = totMs
         lastTriggeredLabel = label
         clickHits++
-        lastStatusNote = true to "Clicked \"${tgt.label}\" in %.2f ms".format(ms)
+        lastStatusNote = true to "Clicked \"${tgt.label}\" in %.2f ms".format(totMs)
+        pushMatchClickLog(label, "CLICKED", "→ ${tgt.label}", totMs)
         mainHandler.post { flashTargetRing() }
         return true
     }
@@ -2098,22 +3013,20 @@ class TagOverlayController(
     }
 
     private fun testCompiled(rule: CompiledRule, hay: String, lowerHay: String): Boolean {
-        if (rule.mode == "regex") {
-            return rule.regex?.matcher(hay)?.find() == true
-        }
-        val src = if (rule.caseSensitive) hay else lowerHay
-        val tgt = if (rule.caseSensitive) rule.pattern else rule.lowerPattern
-        if (rule.mode == "exact") {
-            return TOKEN_SPLIT_RX.split(src).any { it == tgt }
-        }
-        return src.contains(tgt)
+        return TriggerTapEngine.matchesRule(
+            pattern = rule.pattern,
+            mode = rule.mode,
+            caseSensitive = rule.caseSensitive,
+            rawText = hay,
+            lowerText = lowerHay,
+            compiledRegex = rule.regex,
+        )
     }
 
     private fun buildHaystack(ex: ProxyExchange): String {
-        val bodySample = if (ex.responseBody.isNotEmpty()) {
-            String(ex.responseBody, 0, min(ex.responseBody.size, 8192), StandardCharsets.UTF_8)
-        } else ""
-        return "${ex.method} ${ex.target}\n${ex.responseMime}\n${ex.status}\n${ex.request}\n${ex.responseHeaders}\n$bodySample"
+        val bodySample = TriggerTapEngine.bodyTextOf(ex, 8192)
+        val extras = if (bodySample.isNotEmpty()) TriggerTapEngine.decodeExtras(bodySample) else ""
+        return "${ex.method} ${ex.target}\n${ex.responseMime}\n${ex.status}\n${ex.request}\n${ex.responseHeaders}\n$bodySample$extras"
     }
 
     private fun buildSuggestions(): List<String> {
@@ -2135,9 +3048,10 @@ class TagOverlayController(
     private fun isCrashMarker(ex: ProxyExchange): Boolean {
         val path = pathOf(ex).lowercase(Locale.ROOT)
         if (CRASH_HINTS.any { path.contains(it) }) return true
-        if (ex.responseBody.isNotEmpty()) {
-            val sample = String(ex.responseBody, 0, min(ex.responseBody.size, 2048), StandardCharsets.UTF_8).lowercase(Locale.ROOT)
-            if (CRASH_HINTS.any { sample.contains("\"$it\"") }) return true
+        val sample = TriggerTapEngine.bodyTextOf(ex, 2048)
+        if (sample.isNotEmpty()) {
+            if (TriggerTapEngine.extractCrashMultiplierFromPacket(sample) >= 1.0) return true
+            if (TriggerTapEngine.isCrashLikeTagText(sample)) return true
         }
         return false
     }
@@ -2167,17 +3081,26 @@ class TagOverlayController(
         for (round in rounds) {
             val tailStart = max(0, round.exchanges.size - 4)
             round.exchanges.forEachIndexed { idx, ex ->
+                if (TriggerTapEngine.isNetNoiseAssetUrl(ex.target)) return@forEachIndexed
                 val p = pathOf(ex)
                 val tokens = mutableListOf<Triple<String, String, Boolean>>()
                 if (p.length > 2) tokens.add(Triple(p.substringBefore('?'), "path:${p.substringBefore('?')}", FILE_EXT_RX.matcher(p).find()))
-                if (ex.responseBody.isNotEmpty()) {
-                    val text = String(ex.responseBody, 0, min(ex.responseBody.size, 16_384), StandardCharsets.UTF_8)
+                val text = TriggerTapEngine.bodyTextOf(ex, 16_384)
+                if (text.isNotEmpty() && !TriggerTapEngine.isHeartbeatPacket(text)) {
+                    val discovered = TriggerTapEngine.discoverLiveTags(listOf(ex))
+                    discovered.take(8).forEach { dt ->
+                        if (!TriggerTapEngine.isPureMultiplierTagText(dt.tag) && !TriggerTapEngine.isAnalyticsOrNoiseTag(dt.tag)) {
+                            tokens.add(Triple(dt.tag, "tt:${dt.tag}", false))
+                        }
+                    }
                     val m = TOKEN_KEY_RX.matcher(text)
                     var found = 0
-                    while (m.find() && found < 8) {
+                    while (m.find() && found < 6) {
                         val valStr = m.group(2) ?: continue
-                        tokens.add(Triple(valStr, "ev:$valStr", false))
-                        found++
+                        if (!TriggerTapEngine.isPureMultiplierTagText(valStr) && !TriggerTapEngine.isAnalyticsOrNoiseTag(valStr)) {
+                            tokens.add(Triple(valStr, "ev:$valStr", false))
+                            found++
+                        }
                     }
                 }
                 for ((pattern, key, isFile) in tokens) {
@@ -2207,7 +3130,7 @@ class TagOverlayController(
                 key = key,
                 label = info.first.ifBlank { info.second.take(14) },
                 pattern = info.second,
-                mode = "contains",
+                mode = TriggerTapEngine.autoDetectMode(info.second, "contains"),
                 roundsHit = hitCount,
                 totalRounds = rounds.size,
                 consecutiveStreak = maxStreak,
@@ -2234,14 +3157,15 @@ class TagOverlayController(
     }
 
     private fun applyCandidate(cand: DiscoveredCandidate) {
+        val effMode = TriggerTapEngine.autoDetectMode(cand.pattern, cand.mode)
         val existing = tags.firstOrNull { it.pattern.equals(cand.pattern, ignoreCase = true) }
         val id = if (existing != null) {
             val idx = tags.indexOf(existing)
-            if (idx >= 0) tags[idx] = existing.copy(enabled = true)
+            if (idx >= 0) tags[idx] = existing.copy(enabled = true, mode = effMode)
             existing.id
         } else {
             val nid = "tag-${System.currentTimeMillis()}"
-            tags.add(0, TagRule(nid, cand.label, cand.pattern, cand.mode, false, true))
+            tags.add(0, TagRule(nid, cand.label, cand.pattern, effMode, false, true))
             nid
         }
         clickerPrefs = clickerPrefs.copy(triggerTagId = id)
@@ -2249,12 +3173,16 @@ class TagOverlayController(
         saveClicker()
         recompileRules()
         recomputeMatches()
-        if (cand.verified) {
-            seenTriggerIds.clear()
-            cachedExchanges.forEach { seenTriggerIds.add(it.id) }
+        if (cand.verified || autoArmOnAdd) {
+            snapshotSeenExchanges()
             firedThisRound = false
+            lastClickAtMs = 0L
             armed = true
-            lastStatusNote = true to "Verified (${cand.consecutiveStreak}/${cand.requiredRounds}R) & Armed \"${cand.label}\""
+            lastStatusNote = if (cand.verified) {
+                true to "Verified (${cand.consecutiveStreak}/${cand.requiredRounds}R) & Armed \"${cand.label}\""
+            } else {
+                true to "Added & Armed \"${cand.label}\" (${cand.consecutiveStreak}/${cand.requiredRounds}R)"
+            }
         } else {
             lastStatusNote = false to "Added \"${cand.label}\" · waiting ${cand.requiredRounds}R streak."
         }
@@ -2378,8 +3306,9 @@ class TagOverlayController(
         "request" -> ex.request
         "headers" -> ex.responseHeaders
         else -> {
-            val full = if (ex.responseBody.isNotEmpty()) ex else runCatching { exchangeReader(ex.id) }.getOrNull() ?: ex
-            if (full.responseBody.isEmpty()) "" else String(full.responseBody, 0, min(full.responseBody.size, 16_384), StandardCharsets.UTF_8)
+            val full = if (ex.responseBody.isNotEmpty() || ex.streamLog.isNotEmpty()) ex else runCatching { exchangeReader(ex.id) }.getOrNull() ?: ex
+            val raw = TriggerTapEngine.bodyTextOf(full, 16_384)
+            TriggerTapEngine.prettyJsonIfPossible(raw)
         }
     }
 
