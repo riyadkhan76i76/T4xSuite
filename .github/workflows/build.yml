@@ -4,8 +4,15 @@ on:
   push:
     branches: [ main ]
     tags: [ 'v*' ]
+    paths:
+      - 'T4xSuite/**'
+      - '.github/workflows/build.yml'
   pull_request:
     branches: [ main ]
+    paths:
+      - 'T4xSuite/**'
+      - '.github/workflows/build.yml'
+
 
 jobs:
   build:
