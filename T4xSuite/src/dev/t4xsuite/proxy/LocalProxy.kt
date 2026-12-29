@@ -4109,12 +4109,18 @@ class LocalProxy(private val listener: Listener, spoolDirectory: java.io.File? =
         synchronized(historyLock) {
             if (history.find(row.id) == null) return
             val current = row.streamLog
-            if (!current.endsWith(STREAM_LOG_TRUNCATED)) {
-                val limit = MAX_STREAM_LOG - STREAM_LOG_TRUNCATED.length
-                val entry = line.take(maxOf(0, limit - 1)) + "\n"
-                row.streamLog = if (current.length + entry.length > limit) {
-                    current.take(maxOf(0, limit - entry.length)) + entry + STREAM_LOG_TRUNCATED
-                } else current + entry
+            val header = STREAM_LOG_TRUNCATED + "\n"
+            val body = if (current.startsWith(header)) current.substring(header.length) else current
+            val limit = maxOf(256, MAX_STREAM_LOG - header.length)
+            val entry = line.take(maxOf(0, limit - 1)) + "\n"
+            row.streamLog = if (body.length + entry.length > limit) {
+                val keep = maxOf(0, limit - entry.length)
+                val tail = if (keep > 0 && body.length > keep) body.substring(body.length - keep) else ""
+                header + tail + entry
+            } else if (body !== current) {
+                header + body + entry
+            } else {
+                body + entry
             }
             history.update(row)
             val now = System.nanoTime()

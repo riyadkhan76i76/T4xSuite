@@ -85,7 +85,7 @@ export function App() {
   }, []);
 
   const recordExchange = (ex: Exchange) => {
-    trafficWorker.appendExchange(ex);
+    trafficWorker.dispatchInstantExchange(ex);
     pendingRecordRef.current.unshift(ex);
     if (rafFlushRef.current !== null) return;
     rafFlushRef.current = requestAnimationFrame(() => {

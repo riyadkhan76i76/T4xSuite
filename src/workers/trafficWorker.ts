@@ -9,12 +9,12 @@ import {
   type MultiSourceTagCandidate,
   type PreCrashSequenceReport,
 } from '../lib/triggerTapAnalytics';
+import { isCrashLikeTagText } from '../lib/triggerTapEngine';
 import type { TrafficExchange } from '../types';
 
 const STATIC_RE = /\.(png|jpe?g|gif|svg|ico|webp|woff2?|ttf|eot|css)(\?|$)/i;
 const MAX_RETAINED = 10000;
 const MAX_LOG_ENTRIES = 120;
-const LOG_FLUSH_MS = 120;
 
 export interface SitemapPathEntry {
   id: string;
@@ -66,10 +66,20 @@ export interface TagAnalyticsPayload {
   deepCandidates: MultiSourceTagCandidate[];
 }
 
+export interface InstantSignalPayload {
+  id?: string;
+  text: string;
+  resetRound: boolean;
+  source: 'ws' | 'exchange';
+  sentAt: number;
+  processedAt: number;
+}
+
 export type TrafficWorkerRequest =
   | { type: 'SET_EXCHANGES'; exchanges: Exchange[] }
-  | { type: 'APPEND_EXCHANGE'; exchange: Exchange }
-  | { type: 'APPEND_EXCHANGES'; exchanges: Exchange[]; prepend?: boolean }
+  | { type: 'APPEND_EXCHANGE'; exchange: Exchange; sentAt?: number }
+  | { type: 'APPEND_EXCHANGES'; exchanges: Exchange[]; prepend?: boolean; sentAt?: number }
+  | { type: 'WS_FRAME'; text: string; id?: string; resetRound?: boolean; sentAt: number }
   | { type: 'DELETE_EXCHANGE'; id: string }
   | { type: 'CLEAR_EXCHANGES' }
   | { type: 'FILTER_HISTORY'; requestId: number; payload: FilterRequestPayload }
@@ -78,10 +88,12 @@ export type TrafficWorkerRequest =
   | { type: 'ANALYZE_TAGS'; requestId: number; lookbackMs: number; exchanges: TrafficExchange[] };
 
 export type TrafficWorkerResponse =
+  | { type: 'READY' }
   | { type: 'FILTER_RESULT'; requestId: number; payload: FilterResultPayload }
   | { type: 'SITEMAP_RESULT'; requestId: number; groups: SitemapGroupData[] }
   | { type: 'PARSE_HAR_RESULT'; requestId: number; exchanges?: Exchange[]; error?: string }
   | { type: 'TAG_ANALYTICS_RESULT'; requestId: number; payload: TagAnalyticsPayload }
+  | { type: 'INSTANT_SIGNAL'; payload: InstantSignalPayload }
   | { type: 'LOG_BATCH'; entries: ExchangeLogEntry[]; totalLogged: number };
 
 interface WorkerGlobalLike {
@@ -107,7 +119,7 @@ let findingsDirty = true;
 let logSeq = 0;
 let logBuffer: ExchangeLogEntry[] = [];
 let pendingLogFlush: ExchangeLogEntry[] = [];
-let flushTimer: ReturnType<typeof setTimeout> | null = null;
+let flushQueued = false;
 
 function buildIndexEntry(ex: Exchange): IndexedExchange {
   const reqHeaderText = ex.requestHeaders.map((h) => `${h.name}:${h.value}`).join(' ');
@@ -147,9 +159,10 @@ function scheduleLogFlush(entry?: ExchangeLogEntry): void {
     logBuffer.unshift(entry);
     if (logBuffer.length > MAX_LOG_ENTRIES) logBuffer.length = MAX_LOG_ENTRIES;
   }
-  if (flushTimer !== null) return;
-  flushTimer = setTimeout(() => {
-    flushTimer = null;
+  if (flushQueued) return;
+  flushQueued = true;
+  queueMicrotask(() => {
+    flushQueued = false;
     if (pendingLogFlush.length === 0) return;
     const batch = pendingLogFlush;
     pendingLogFlush = [];
@@ -158,7 +171,23 @@ function scheduleLogFlush(entry?: ExchangeLogEntry): void {
       entries: batch,
       totalLogged: logSeq,
     });
-  }, LOG_FLUSH_MS);
+  });
+}
+
+function emitExchangeSignal(entry: IndexedExchange, sentAt?: number): void {
+  const isWs = entry.ex.protocol === 'ws';
+  const text = `${entry.ex.method} ${entry.ex.url}\n${entry.ex.mime}\n${entry.ex.status}\n${entry.ex.requestBody}\n${entry.ex.responseBody}`;
+  workerSelf.postMessage({
+    type: 'INSTANT_SIGNAL',
+    payload: {
+      id: entry.ex.id,
+      text,
+      resetRound: isCrashLikeTagText(text),
+      source: isWs ? 'ws' : 'exchange',
+      sentAt: sentAt ?? performance.now(),
+      processedAt: performance.now(),
+    },
+  });
 }
 
 function recomputeStatsIfNeeded(): void {
@@ -190,7 +219,7 @@ function replaceStore(exchanges: Exchange[]): void {
   findingsDirty = true;
 }
 
-function appendOne(ex: Exchange): void {
+function appendOne(ex: Exchange, sentAt?: number): void {
   const existing = indexById.get(ex.id);
   if (existing) {
     cachedUsedBytes -= existing.totalBytes;
@@ -210,10 +239,11 @@ function appendOne(ex: Exchange): void {
     }
   }
   findingsDirty = true;
+  emitExchangeSignal(entry, sentAt);
   scheduleLogFlush(toLogEntry(ex));
 }
 
-function appendMany(exchanges: Exchange[], prepend = true): void {
+function appendMany(exchanges: Exchange[], prepend = true, sentAt?: number): void {
   if (exchanges.length === 0) return;
   const freshEntries: IndexedExchange[] = [];
   for (const ex of exchanges) {
@@ -227,6 +257,7 @@ function appendMany(exchanges: Exchange[], prepend = true): void {
     indexById.set(ex.id, entry);
     cachedUsedBytes += entry.totalBytes;
     freshEntries.push(entry);
+    emitExchangeSignal(entry, sentAt);
     scheduleLogFlush(toLogEntry(ex));
   }
   store = prepend ? [...freshEntries, ...store] : [...store, ...freshEntries];
@@ -330,10 +361,23 @@ workerSelf.onmessage = (event: MessageEvent<TrafficWorkerRequest>) => {
       replaceStore(msg.exchanges);
       break;
     case 'APPEND_EXCHANGE':
-      appendOne(msg.exchange);
+      appendOne(msg.exchange, msg.sentAt);
       break;
     case 'APPEND_EXCHANGES':
-      appendMany(msg.exchanges, msg.prepend !== false);
+      appendMany(msg.exchanges, msg.prepend !== false, msg.sentAt);
+      break;
+    case 'WS_FRAME':
+      workerSelf.postMessage({
+        type: 'INSTANT_SIGNAL',
+        payload: {
+          id: msg.id,
+          text: msg.text,
+          resetRound: Boolean(msg.resetRound) || isCrashLikeTagText(msg.text),
+          source: 'ws',
+          sentAt: msg.sentAt,
+          processedAt: performance.now(),
+        },
+      });
       break;
     case 'DELETE_EXCHANGE':
       deleteById(msg.id);
@@ -396,3 +440,5 @@ workerSelf.onmessage = (event: MessageEvent<TrafficWorkerRequest>) => {
     }
   }
 };
+
+workerSelf.postMessage({ type: 'READY' });

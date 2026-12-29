@@ -19,10 +19,12 @@ import android.text.TextUtils
 import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.webkit.WebView
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.CheckBox
@@ -68,8 +70,12 @@ class TagOverlayController(
         private const val KEY_CLICKER = "clicker_json"
         private const val KEY_BADGE_X = "badge_x"
         private const val KEY_BADGE_Y = "badge_y"
+        private const val KEY_AUTO_SCROLL = "auto_scroll_log"
+        private const val KEY_AUTO_TAG = "auto_apply_tags"
         private const val MAX_ANALYZE_BYTES = 20L * 1024L * 1024L
         private const val MAX_PREVIEW_CHARS = 8000
+        private const val MAX_LOG_ENTRIES = 24
+        private const val MAX_AUTO_PLACED_TAGS = 3
 
         private const val BG_PANEL = 0xF5120508.toInt()
         private const val BG_HEADER = 0x99380B12.toInt()
@@ -107,6 +113,8 @@ class TagOverlayController(
         private const val TAG_OVERLAY_MARKER = "t4x_tag_overlay_view"
         private val ERR_RX = Pattern.compile("\\b(error|failed|denied|timeout|exception)\\b", Pattern.CASE_INSENSITIVE)
         private val TOKEN_SPLIT_RX = Pattern.compile("[\\s,;\"'{}\\[\\]():=/]+")
+        private val PATH_SPLIT_RX = Regex("[/?&=._-]+")
+        private val AUTO_TAG_CATS = setOf("FULL-WS", "JSON-SMS", "STATE", "FLAG", "EVENT", "API-SIG")
     }
 
     private enum class OverlayTab(val label: String) {
@@ -234,6 +242,8 @@ class TagOverlayController(
     private var clickerPrefs = ClickerPrefs()
     @Volatile private var armed = false
     @Volatile private var autoArmOnAdd = true
+    @Volatile private var autoApplyTags = true
+    @Volatile private var autoScrollLog = true
     @Volatile private var firedThisRound = false
     @Volatile private var lastClickAtMs = 0L
     private var lockedViewRef: WeakReference<View>? = null
@@ -244,6 +254,9 @@ class TagOverlayController(
     private var lastLatencyMs: Double? = null
     private var lastTriggeredLabel: String? = null
     private val matchClickLog = mutableListOf<MatchClickLogEntry>()
+    private var matchLogSeq = 0
+    private var autoPlacedCount = 0
+    private val dismissedAutoPatterns = mutableSetOf<String>()
     private var pickingView = false
     private var pinPlacing = false
     private var pinX = 0f
@@ -265,7 +278,9 @@ class TagOverlayController(
     private val activeRoundExchanges = mutableListOf<ProxyExchange>()
     private val seenRoundIds = mutableSetOf<Long>()
     private val seenTriggerIds = mutableSetOf<Long>()
+    private val lastRespLenById = HashMap<Long, Int>()
     private val lastStreamLogLenById = HashMap<Long, Int>()
+    private val lastStreamTailById = HashMap<Long, String>()
     private var scanResult: RoundScanResult? = null
     private var candidateFilter = CandidateFilter.ALL
 
@@ -307,6 +322,9 @@ class TagOverlayController(
     // Background job tracking & cached TriggerTap V5 analytics (zero main-thread blocking)
     @Volatile private var matchJobGen = 0
     @Volatile private var v5JobGen = 0
+    @Volatile private var scanJobGen = 0
+    @Volatile private var scanLoading = false
+    @Volatile private var liveViewsPostPending = false
     private var v5CacheKey = ""
     private var v5DiscoveredTags: List<TriggerTapEngine.DiscoveredLiveTag> = emptyList()
     private var v5SeqReport: TriggerTapEngine.PreCrashSequenceReport? = null
@@ -317,11 +335,21 @@ class TagOverlayController(
     // Lightweight live-updated views inside Tags tab (avoid tearing down whole ScrollView)
     private var liveMatchStatsView: TextView? = null
     private var liveMatchNoteView: TextView? = null
+    private var liveMatchLogWrap: LinearLayout? = null
+    private var liveMatchLogScroll: ScrollView? = null
     private var liveMatchLogBox: LinearLayout? = null
+    private var liveMatchLogCountView: TextView? = null
+    private var autoScrollTrackView: FrameLayout? = null
+    private var autoScrollThumbView: View? = null
+    private var autoScrollLabelView: TextView? = null
     private var v5ContentContainer: LinearLayout? = null
+    private var lastRenderedLogSeq = -1
+    private var lastRenderedStatsLine = ""
+    private var lastRenderedNoteKey = ""
 
     private var lastRenderedFilesSig = ""
     private var lastFilesRenderAtMs = 0L
+    private var lastSeenExchangeCount = 0
     private var lastStreamLenSum = 0L
     private var pendingRefresh = false
     private val refreshRunnable = Runnable {
@@ -357,7 +385,11 @@ class TagOverlayController(
         val initial = runCatching { historyProvider() }.getOrDefault(emptyList())
         initial.forEach {
             seenTriggerIds.add(it.id)
-            if (it.streamLog.isNotEmpty()) lastStreamLogLenById[it.id] = it.streamLog.length
+            if (it.responseBody.isNotEmpty()) lastRespLenById[it.id] = it.responseBody.size
+            if (it.streamLog.isNotEmpty()) {
+                lastStreamLogLenById[it.id] = it.streamLog.length
+                lastStreamTailById[it.id] = it.streamLog.takeLast(128)
+            }
         }
         cachedExchanges = initial
         mountUi(activity)
@@ -407,14 +439,25 @@ class TagOverlayController(
 
         badgeX = prefs.getFloat(KEY_BADGE_X, -1f)
         badgeY = prefs.getFloat(KEY_BADGE_Y, -1f)
+        autoScrollLog = prefs.getBoolean(KEY_AUTO_SCROLL, true)
+        autoApplyTags = prefs.getBoolean(KEY_AUTO_TAG, true)
     }
 
     private fun saveTags() {
-        prefs.edit().putString(KEY_TAGS, gson.toJson(tags)).apply()
+        val snap = ArrayList(tags)
+        prefs.edit().putString(KEY_TAGS, gson.toJson(snap)).apply()
     }
 
     private fun saveClicker() {
-        prefs.edit().putString(KEY_CLICKER, gson.toJson(clickerPrefs)).apply()
+        val snap = clickerPrefs
+        prefs.edit().putString(KEY_CLICKER, gson.toJson(snap)).apply()
+    }
+
+    private fun saveOverlayToggles() {
+        prefs.edit()
+            .putBoolean(KEY_AUTO_SCROLL, autoScrollLog)
+            .putBoolean(KEY_AUTO_TAG, autoApplyTags)
+            .apply()
     }
 
     private fun recompileRules() {
@@ -467,7 +510,13 @@ class TagOverlayController(
         bodyContainer = null
         liveMatchStatsView = null
         liveMatchNoteView = null
+        liveMatchLogWrap = null
+        liveMatchLogScroll = null
         liveMatchLogBox = null
+        liveMatchLogCountView = null
+        autoScrollTrackView = null
+        autoScrollThumbView = null
+        autoScrollLabelView = null
         v5ContentContainer = null
         targetRingView = null
         pinOverlayView = null
@@ -483,37 +532,74 @@ class TagOverlayController(
         var streamLenSum = 0L
         for (ex in current) {
             val sLen = ex.streamLog.length
+            val rLen = ex.responseBody.size
             if (sLen > 0) streamLenSum += sLen
             if (seenTriggerIds.add(ex.id)) {
                 fresh.add(ex)
-                if (sLen > 0) lastStreamLogLenById[ex.id] = sLen
-            } else if (sLen > 0) {
-                // Live WebSocket / SSE frames append to ex.streamLog while keeping the same exchange id!
-                val prevLen = lastStreamLogLenById[ex.id] ?: 0
-                if (sLen > prevLen) {
-                    val delta = ex.streamLog.substring(prevLen, sLen)
+                if (rLen > 0) lastRespLenById[ex.id] = rLen
+                if (sLen > 0) {
                     lastStreamLogLenById[ex.id] = sLen
-                    if (delta.isNotBlank() && freshStreamDeltas.size < 16) freshStreamDeltas.add(delta)
+                    lastStreamTailById[ex.id] = ex.streamLog.takeLast(128)
+                    val initTail = if (sLen > 4096) ex.streamLog.substring(sLen - 4096) else ex.streamLog
+                    if (initTail.isNotBlank() && freshStreamDeltas.size < 24) freshStreamDeltas.add(initTail)
+                }
+            } else {
+                // Catch HTTP response bodies that arrive AFTER the initial CONNECTED row!
+                val prevRespLen = lastRespLenById[ex.id] ?: 0
+                if (rLen > prevRespLen) {
+                    lastRespLenById[ex.id] = rLen
+                    fresh.add(ex)
+                }
+                // Live WebSocket / SSE frames append to ex.streamLog (including rolling tail updates at 64KB!)
+                if (sLen > 0) {
+                    val prevLen = lastStreamLogLenById[ex.id] ?: 0
+                    val prevTail = lastStreamTailById[ex.id]
+                    val curTail = ex.streamLog.takeLast(128)
+                    if (sLen > prevLen) {
+                        val delta = ex.streamLog.substring(prevLen, sLen)
+                        lastStreamLogLenById[ex.id] = sLen
+                        lastStreamTailById[ex.id] = curTail
+                        if (delta.isNotBlank() && freshStreamDeltas.size < 24) freshStreamDeltas.add(delta)
+                    } else if (prevTail != null && curTail != prevTail) {
+                        // Rolling buffer trimmed from front — extract only newly appended suffix
+                        val delta = extractRollingDelta(ex.streamLog, prevTail)
+                        lastStreamLogLenById[ex.id] = sLen
+                        lastStreamTailById[ex.id] = curTail
+                        if (delta.isNotBlank() && freshStreamDeltas.size < 24) freshStreamDeltas.add(delta)
+                    } else if (prevTail == null) {
+                        lastStreamLogLenById[ex.id] = sLen
+                        lastStreamTailById[ex.id] = curTail
+                    }
                 }
             }
         }
-        // Keep bounded map for old non-stream entries if history grows huge
+        // Keep bounded maps if history grows huge
         if (lastStreamLogLenById.size > 400) {
             val alive = current.asSequence().filter { it.streamLog.isNotEmpty() }.map { it.id }.toHashSet()
             lastStreamLogLenById.keys.retainAll(alive)
+            lastStreamTailById.keys.retainAll(alive)
+        }
+        if (lastRespLenById.size > 1500) {
+            val aliveIds = current.asSequence().take(800).map { it.id }.toHashSet()
+            lastRespLenById.keys.retainAll(aliveIds)
         }
         cachedExchanges = current
         lastStreamLenSum = streamLenSum
 
         if (fresh.isNotEmpty() || freshStreamDeltas.isNotEmpty()) {
-            // Auto reset 1x/R latch on crash marker (HTTP or live WS frame)
+            // Auto reset 1x/R latch on round-end / crash / next-round markers (HTTP or live WS frame)
             if (firedThisRound) {
-                val sawCrash = fresh.any(::isCrashMarker) || freshStreamDeltas.any {
+                val sawReset = fresh.any(::isCrashMarker) || freshStreamDeltas.any {
                     val low = it.lowercase(Locale.ROOT)
-                    (low.contains("crash") || low.contains("bust") || low.contains("final") || low.contains("end") || low.contains("mult") || low.contains("coef")) &&
-                        (TriggerTapEngine.extractCrashMultiplierFromPacket(it) >= 1.0 || TriggerTapEngine.isCrashLikeTagText(it))
+                    (low.contains("crash") || low.contains("bust") || low.contains("final") || low.contains("end") ||
+                        low.contains("mult") || low.contains("coef") || low.contains("flew") || low.contains("explode") ||
+                        low.contains("settled") || low.contains("gameover") || low.contains("waiting") || low.contains("betting") ||
+                        low.contains("new_round") || low.contains("round_end") || low.contains("\"state\":3") || low.contains("\"state\":4")) &&
+                        (TriggerTapEngine.extractCrashMultiplierFromPacket(it) >= 1.0 || TriggerTapEngine.isCrashLikeTagText(it) ||
+                            low.contains("waiting") || low.contains("new_round") || low.contains("betting") ||
+                            low.contains("\"state\":3") || low.contains("\"state\":4"))
                 }
-                if (sawCrash) firedThisRound = false
+                if (sawReset) firedThisRound = false
             }
             if (watchingRounds && fresh.isNotEmpty()) {
                 for (ex in fresh) {
@@ -522,7 +608,7 @@ class TagOverlayController(
                     }
                 }
             }
-            // Ultra-fast <1ms match + click trigger path (zero Base64 regex, single JSON parse per packet)
+            // Ultra-fast <1ms match + real WebView touch click on every matching HTTP response or live WS frame
             if (armed) {
                 var triggered = false
                 for (delta in freshStreamDeltas) {
@@ -532,21 +618,48 @@ class TagOverlayController(
                     }
                 }
                 if (!triggered) {
-                    for (ex in fresh.take(8)) {
+                    for (ex in fresh.take(24)) {
                         if (TriggerTapEngine.isBinaryExchange(ex)) continue
                         if (matchAndFire(buildFastHaystack(ex))) break
                     }
                 }
                 if (triggered || matchClickLog.isNotEmpty()) {
-                    mainHandler.post { if (!detached && isOpen && activeTab == OverlayTab.TAGS) updateLiveMatchViews() }
+                    scheduleLiveMatchViewsUpdate()
                 }
             }
         }
 
-        if (!pendingRefresh) {
+        val countChanged = current.size != lastSeenExchangeCount
+        lastSeenExchangeCount = current.size
+        if ((fresh.isNotEmpty() || freshStreamDeltas.isNotEmpty() || countChanged) && !pendingRefresh) {
             pendingRefresh = true
-            mainHandler.postDelayed(refreshRunnable, 500L)
+            mainHandler.postDelayed(refreshRunnable, 450L)
         }
+    }
+
+    private fun scheduleLiveMatchViewsUpdate() {
+        if (detached || !isOpen || activeTab != OverlayTab.TAGS || liveViewsPostPending) return
+        liveViewsPostPending = true
+        mainHandler.post {
+            liveViewsPostPending = false
+            if (!detached && isOpen && activeTab == OverlayTab.TAGS) {
+                updateLiveMatchViews()
+            }
+        }
+    }
+
+    private fun extractRollingDelta(streamLog: String, prevTail: String): String {
+        val anchorLen = min(48, prevTail.length)
+        if (anchorLen > 0) {
+            val anchor = prevTail.substring(prevTail.length - anchorLen)
+            val idx = streamLog.lastIndexOf(anchor)
+            if (idx >= 0) {
+                val start = idx + anchorLen
+                if (start < streamLog.length) return streamLog.substring(start)
+                return ""
+            }
+        }
+        return if (streamLog.length > 4096) streamLog.substring(streamLog.length - 4096) else streamLog
     }
 
     fun onDocumentResult(resultCode: Int, data: Intent?) {
@@ -1022,9 +1135,30 @@ class TagOverlayController(
                 text = "Arm"
                 isChecked = autoArmOnAdd
                 setTextColor(TEXT_SOFT)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
                 typeface = Typeface.MONOSPACE
                 setOnCheckedChangeListener { _, checked -> autoArmOnAdd = checked }
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = dp(2)
+                }
+            }
+            val autoTagCheck = CheckBox(ctx).apply {
+                text = "Auto"
+                isChecked = autoApplyTags
+                setTextColor(TEXT_EMERALD)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
+                typeface = Typeface.MONOSPACE
+                setOnCheckedChangeListener { _, checked ->
+                    autoApplyTags = checked
+                    saveOverlayToggles()
+                    if (checked) {
+                        val disc = v5DiscoveredTags
+                        if (disc.isNotEmpty()) autoApplyDiscoveredTags(disc)
+                        else ensureV5DataAsync(forceIfStale = true)
+                    }
+                    updateBadgeAndStats()
+                    renderActiveTab()
+                }
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     marginStart = dp(2)
                 }
@@ -1078,6 +1212,7 @@ class TagOverlayController(
             ctrlRow.addView(modeSpinner)
             ctrlRow.addView(caseCheck)
             ctrlRow.addView(autoArmCheck)
+            ctrlRow.addView(autoTagCheck)
             ctrlRow.addView(spacer)
             ctrlRow.addView(addBtn)
             addView(ctrlRow)
@@ -1213,6 +1348,7 @@ class TagOverlayController(
                 val delBtn = monoText(ctx, "✕", 11f, TEXT_MUTED, bold = true).apply {
                     setPadding(dp(8), dp(4), dp(4), dp(4))
                     setOnClickListener {
+                        dismissedAutoPatterns.add(tag.pattern.lowercase(Locale.ROOT))
                         tags.removeAll { it.id == tag.id }
                         if (activeTagId == tag.id) activeTagId = null
                         saveTags()
@@ -1284,6 +1420,24 @@ class TagOverlayController(
                         pickerBannerView?.visibility = View.VISIBLE
                         closePanel()
                     }
+                }
+            })
+
+            addView(monoText(ctx, if (autoApplyTags) "AUTO-TAG" else "MANUAL", 8f, if (autoApplyTags) TEXT_EMERALD else TEXT_MUTED, bold = true).apply {
+                setPadding(dp(5), dp(4), dp(5), dp(4))
+                background = roundBg(if (autoApplyTags) BG_EMERALD_SOFT else 0x55000000.toInt(), 5, if (autoApplyTags) BORDER_EMERALD else BORDER_RED_SOFT, 1)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(4)
+                }
+                setOnClickListener {
+                    autoApplyTags = !autoApplyTags
+                    saveOverlayToggles()
+                    if (autoApplyTags) {
+                        val disc = v5DiscoveredTags
+                        if (disc.isNotEmpty()) autoApplyDiscoveredTags(disc)
+                        else ensureV5DataAsync(forceIfStale = true)
+                    }
+                    renderActiveTab()
                 }
             })
 
@@ -1373,16 +1527,107 @@ class TagOverlayController(
         liveMatchNoteView = noteView
         addView(noteView)
 
+        val logWrap = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(6), dp(5), dp(6), dp(5))
+            background = roundBg(0x88000000.toInt(), 6, 0x35EF4444.toInt(), 1)
+            layoutParams = topMargin(5)
+        }
+        val feedHeader = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(4))
+        }
+        val feedCountView = monoText(ctx, "MATCHED FEED (${matchClickLog.size})", 7.8f, TEXT_MUTED, bold = true).apply {
+            letterSpacing = 0.08f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        liveMatchLogCountView = feedCountView
+        feedHeader.addView(feedCountView)
+
+        val switchRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(1), dp(2), dp(1))
+            setOnClickListener {
+                autoScrollLog = !autoScrollLog
+                saveOverlayToggles()
+                updateAutoScrollSwitchUi()
+                if (autoScrollLog) {
+                    liveMatchLogScroll?.post { liveMatchLogScroll?.fullScroll(View.FOCUS_DOWN) }
+                }
+            }
+        }
+        val switchLabel = monoText(ctx, "AUTO-SCROLL", 7.3f, if (autoScrollLog) TEXT_EMERALD else TEXT_MUTED, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(5)
+            }
+        }
+        val switchTrack = FrameLayout(ctx).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(28), dp(14))
+        }
+        val switchThumb = View(ctx).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(10), dp(10)).apply {
+                gravity = (if (autoScrollLog) Gravity.END else Gravity.START) or Gravity.CENTER_VERTICAL
+                marginStart = dp(2)
+                marginEnd = dp(2)
+            }
+        }
+        switchTrack.addView(switchThumb)
+        switchRow.addView(switchLabel)
+        switchRow.addView(switchTrack)
+        feedHeader.addView(switchRow)
+        autoScrollLabelView = switchLabel
+        autoScrollTrackView = switchTrack
+        autoScrollThumbView = switchThumb
+        updateAutoScrollSwitchUi()
+
+        logWrap.addView(feedHeader)
+
+        val logScroll = ScrollView(ctx).apply {
+            isVerticalScrollBarEnabled = true
+            isNestedScrollingEnabled = true
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(104))
+        }
         val logBox = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(6), dp(4), dp(6), dp(4))
-            background = roundBg(0x88000000.toInt(), 5, 0x30EF4444.toInt(), 1)
-            layoutParams = topMargin(5)
-            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
+        logScroll.addView(logBox)
+        logWrap.addView(logScroll)
+        liveMatchLogWrap = logWrap
+        liveMatchLogScroll = logScroll
         liveMatchLogBox = logBox
-        addView(logBox)
+        lastRenderedLogSeq = -1
+        lastRenderedStatsLine = ""
+        lastRenderedNoteKey = ""
+        addView(logWrap)
         updateLiveMatchViews()
+    }
+
+    private fun updateAutoScrollSwitchUi() {
+        val lbl = autoScrollLabelView
+        val track = autoScrollTrackView
+        val thumb = autoScrollThumbView
+        if (lbl != null) {
+            lbl.setTextColor(if (autoScrollLog) TEXT_EMERALD else TEXT_MUTED)
+        }
+        if (track != null) {
+            track.background = roundBg(
+                if (autoScrollLog) 0x80059669.toInt() else 0x803F0D14.toInt(),
+                7,
+                if (autoScrollLog) BORDER_EMERALD else BORDER_RED_SOFT,
+                1,
+            )
+        }
+        if (thumb != null) {
+            thumb.background = roundBg(if (autoScrollLog) Color.WHITE else TEXT_MUTED, 5)
+            val lp = (thumb.layoutParams as? FrameLayout.LayoutParams) ?: FrameLayout.LayoutParams(dp(10), dp(10))
+            lp.gravity = (if (autoScrollLog) Gravity.END else Gravity.START) or Gravity.CENTER_VERTICAL
+            lp.marginStart = dp(2)
+            lp.marginEnd = dp(2)
+            thumb.layoutParams = lp
+        }
     }
 
     private fun formatMatchStatsLine(): String =
@@ -1390,28 +1635,43 @@ class TagOverlayController(
 
     private fun updateLiveMatchViews() {
         val ctx = activityRef.get() ?: return
-        liveMatchStatsView?.text = formatMatchStatsLine()
+        val statsLine = formatMatchStatsLine()
+        if (statsLine != lastRenderedStatsLine) {
+            lastRenderedStatsLine = statsLine
+            liveMatchStatsView?.text = statsLine
+        }
         val nv = liveMatchNoteView
         if (nv != null) {
             val notePair = lastStatusNote
-            if (notePair != null) {
-                val (ok, note) = notePair
-                nv.text = note
-                nv.setTextColor(if (ok) TEXT_EMERALD else TEXT_AMBER)
-                nv.background = roundBg(if (ok) BG_EMERALD_SOFT else BG_AMBER_SOFT, 5, if (ok) BORDER_EMERALD else BORDER_AMBER, 1)
-                nv.visibility = View.VISIBLE
-            } else {
-                nv.visibility = View.GONE
+            val noteKey = if (notePair != null) "${notePair.first}|${notePair.second}" else ""
+            if (noteKey != lastRenderedNoteKey) {
+                lastRenderedNoteKey = noteKey
+                if (notePair != null) {
+                    val (ok, note) = notePair
+                    nv.text = note
+                    nv.setTextColor(if (ok) TEXT_EMERALD else TEXT_AMBER)
+                    nv.background = roundBg(if (ok) BG_EMERALD_SOFT else BG_AMBER_SOFT, 5, if (ok) BORDER_EMERALD else BORDER_AMBER, 1)
+                    nv.visibility = View.VISIBLE
+                } else {
+                    nv.visibility = View.GONE
+                }
             }
         }
         val lb = liveMatchLogBox
-        if (lb != null) {
+        val ls = liveMatchLogScroll
+        if (lb != null && ls != null && matchLogSeq != lastRenderedLogSeq) {
+            lastRenderedLogSeq = matchLogSeq
+            liveMatchLogCountView?.text = "MATCHED FEED (${matchClickLog.size})"
+            lb.removeAllViews()
             if (matchClickLog.isEmpty()) {
-                lb.visibility = View.GONE
+                lb.addView(monoText(ctx, "Waiting for live matched messages...", 7.8f, TEXT_MUTED).apply {
+                    gravity = Gravity.CENTER
+                    setPadding(dp(4), dp(14), dp(4), dp(14))
+                })
             } else {
-                lb.visibility = View.VISIBLE
-                lb.removeAllViews()
-                matchClickLog.take(6).forEach { entry ->
+                // Chronological order (oldest top -> newest bottom) so auto-scroll locks cleanly to the latest incoming message.
+                for (i in matchClickLog.size - 1 downTo 0) {
+                    val entry = matchClickLog[i]
                     val statusCol = when (entry.status) {
                         "CLICKED" -> TEXT_EMERALD
                         "NO_TARGET", "CD", "1x/R" -> TEXT_AMBER
@@ -1420,15 +1680,19 @@ class TagOverlayController(
                     lb.addView(LinearLayout(ctx).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
-                        addView(monoText(ctx, "${entry.time} ", 7.5f, TEXT_MUTED))
-                        addView(monoText(ctx, entry.tag, 7.8f, TEXT_PRIMARY, bold = true).apply {
+                        setPadding(0, dp(1), 0, dp(1))
+                        addView(monoText(ctx, "${entry.time} ", 7.3f, TEXT_MUTED))
+                        addView(monoText(ctx, entry.tag, 7.6f, TEXT_PRIMARY, bold = true).apply {
                             maxLines = 1
                             ellipsize = TextUtils.TruncateAt.END
                             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                         })
                         val lat = entry.latencyMs?.let { " %.1fms".format(it) } ?: ""
-                        addView(monoText(ctx, "${entry.status}$lat", 7.5f, statusCol, bold = true))
+                        addView(monoText(ctx, "${entry.status}$lat", 7.3f, statusCol, bold = true))
                     })
+                }
+                if (autoScrollLog) {
+                    ls.post { ls.fullScroll(View.FOCUS_DOWN) }
                 }
             }
         }
@@ -1534,16 +1798,70 @@ class TagOverlayController(
                     v5SeqReport = seq
                     v5DeepCandidates = deep
                     v5Multipliers = mults
+                    val autoAdded = if (autoApplyTags && disc.isNotEmpty()) autoApplyDiscoveredTags(disc) else false
                     val ctx = activityRef.get() ?: return@post
-                    val host = v5ContentContainer ?: return@post
-                    val curPanel = v5Panel ?: return@post
                     if (isOpen && activeTab == OverlayTab.TAGS) {
-                        renderV5PanelContent(ctx, host, curPanel)
+                        if (autoAdded) {
+                            renderActiveTab()
+                        } else {
+                            val host = v5ContentContainer ?: return@post
+                            val curPanel = v5Panel ?: return@post
+                            renderV5PanelContent(ctx, host, curPanel)
+                        }
                     }
                 }
             }
         }
         if (submitted.isFailure) v5Loading = false
+    }
+
+    private fun autoApplyDiscoveredTags(discovered: List<TriggerTapEngine.DiscoveredLiveTag>): Boolean {
+        if (!autoApplyTags || autoPlacedCount >= MAX_AUTO_PLACED_TAGS) return false
+        val existingLow = tags.map { it.pattern.lowercase(Locale.ROOT) }.toHashSet()
+        var addedAny = false
+        var firstAddedId: String? = null
+        var firstAddedLabel = ""
+        for (dt in discovered) {
+            if (autoPlacedCount >= MAX_AUTO_PLACED_TAGS) break
+            val clean = dt.tag.trim()
+            if (clean.length < 3) continue
+            val low = clean.lowercase(Locale.ROOT)
+            if (low in existingLow || low in dismissedAutoPatterns) continue
+            if (TriggerTapEngine.isPureMultiplierTagText(clean) || TriggerTapEngine.isAnalyticsOrNoiseTag(clean)) continue
+            if (dt.isPostCrash) continue
+            if (!dt.oncePerRound && dt.cat !in AUTO_TAG_CATS) continue
+            val effMode = TriggerTapEngine.autoDetectMode(clean, dt.mode)
+            val nid = "tag-auto-${System.currentTimeMillis()}-$autoPlacedCount"
+            val label = clean.trim('"', '\'', '{', '}').take(16).ifEmpty { "Auto" }
+            tags.add(0, TagRule(nid, label, clean, effMode, false, true))
+            existingLow.add(low)
+            autoPlacedCount++
+            if (firstAddedId == null) {
+                firstAddedId = nid
+                firstAddedLabel = label
+            }
+            addedAny = true
+        }
+        if (addedAny) {
+            saveTags()
+            recompileRules()
+            if (firstAddedId != null && clickerPrefs.triggerTagId.isBlank()) {
+                clickerPrefs = clickerPrefs.copy(triggerTagId = firstAddedId)
+                saveClicker()
+            }
+            if (autoArmOnAdd && !armed) {
+                snapshotSeenExchanges()
+                firedThisRound = false
+                lastClickAtMs = 0L
+                armed = true
+            }
+            lastStatusNote = true to "Auto-placed tag \"$firstAddedLabel\" (${tags.size} rules active)."
+            scheduleRecomputeMatches {
+                if (!detached) updateBadgeAndStats()
+            }
+            updateBadgeAndStats()
+        }
+        return addedAny
     }
 
     private fun renderV5PanelContent(ctx: ProxyActivity, host: LinearLayout, activePanel: String) {
@@ -2071,17 +2389,24 @@ class TagOverlayController(
 
     private fun snapshotSeenExchanges() {
         seenTriggerIds.clear()
+        lastRespLenById.clear()
         lastStreamLogLenById.clear()
+        lastStreamTailById.clear()
         cachedExchanges.forEach {
             seenTriggerIds.add(it.id)
-            if (it.streamLog.isNotEmpty()) lastStreamLogLenById[it.id] = it.streamLog.length
+            if (it.responseBody.isNotEmpty()) lastRespLenById[it.id] = it.responseBody.size
+            if (it.streamLog.isNotEmpty()) {
+                lastStreamLogLenById[it.id] = it.streamLog.length
+                lastStreamTailById[it.id] = it.streamLog.takeLast(128)
+            }
         }
     }
 
     private fun pushMatchClickLog(tag: String, status: String, detail: String, latencyMs: Double? = null) {
         val now = synchronized(timeFmt) { timeFmt.format(java.util.Date()) }
         matchClickLog.add(0, MatchClickLogEntry(now, tag.take(20), status, detail.take(64), latencyMs))
-        while (matchClickLog.size > 8) matchClickLog.removeAt(matchClickLog.size - 1)
+        while (matchClickLog.size > MAX_LOG_ENTRIES) matchClickLog.removeAt(matchClickLog.size - 1)
+        matchLogSeq++
     }
 
     private fun applyPatternRule(pattern: String, requestedMode: String, setAsTrigger: Boolean) {
@@ -2627,8 +2952,8 @@ class TagOverlayController(
                         setOnClickListener {
                             clickerPrefs = clickerPrefs.copy(requiredRounds = req)
                             saveClicker()
-                            if (manualRounds.isNotEmpty()) scanResult = analyzeRounds(manualRounds, "manual", req)
-                            else if (scanResult != null) runAutoScanHistory()
+                            if (manualRounds.isNotEmpty()) scheduleAnalyzeRounds(manualRounds.toList(), "manual", req)
+                            else if (scanResult != null) scheduleAutoScanHistory()
                             renderActiveTab()
                         }
                     })
@@ -2649,14 +2974,14 @@ class TagOverlayController(
                         manualRounds.add(RoundSnapshot(manualRounds.size + 1, activeRoundExchanges.toList()))
                         activeRoundExchanges.clear()
                         firedThisRound = false
-                        scanResult = analyzeRounds(manualRounds, "manual", clickerPrefs.requiredRounds)
+                        scheduleAnalyzeRounds(manualRounds.toList(), "manual", clickerPrefs.requiredRounds)
                     }
                     renderActiveTab()
                 }.apply {
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 })
-                addView(darkBtn(ctx, "AUTO-SCAN") {
-                    runAutoScanHistory()
+                addView(darkBtn(ctx, if (scanLoading) "SCANNING..." else "AUTO-SCAN") {
+                    scheduleAutoScanHistory()
                     renderActiveTab()
                 }.apply {
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -3014,8 +3339,14 @@ class TagOverlayController(
                 val ty = ev.y
                 pickingView = false
                 catcher.visibility = View.GONE
-                val found = findClickableAt(root, tx, ty)
-                val label = found?.let(::describeView) ?: "Point (${tx.roundToInt()},${ty.roundToInt()})"
+                val webViewAt = findWebViewAt(root, tx, ty)
+                val found = if (webViewAt != null) null else findClickableAt(root, tx, ty)
+                val label = when {
+                    webViewAt != null -> "WebView (${tx.roundToInt()},${ty.roundToInt()})"
+                    found != null -> describeView(found)
+                    else -> "Point (${tx.roundToInt()},${ty.roundToInt()})"
+                }
+                // Always store "point" for WebView so fireLockedClick dispatches real touchscreen DOWN/UP at (tx, ty)
                 clickerPrefs = clickerPrefs.copy(
                     target = LockedTarget(label, tx, ty, found?.id ?: View.NO_ID, if (found != null) "view" else "point"),
                     locked = true
@@ -3052,7 +3383,27 @@ class TagOverlayController(
                 if (hit != null) return hit
             }
         }
-        return if (container.isClickable && container.isEnabled) container else null
+        return if (container !is WebView && container.isClickable && container.isEnabled) container else null
+    }
+
+    private fun findWebViewAt(container: View, x: Float, y: Float): WebView? {
+        if (container.tag == TAG_OVERLAY_MARKER || container.visibility != View.VISIBLE) return null
+        val loc = IntArray(2)
+        val rootLoc = IntArray(2)
+        root.getLocationOnScreen(rootLoc)
+        container.getLocationOnScreen(loc)
+        val lx = loc[0] - rootLoc[0]
+        val ly = loc[1] - rootLoc[1]
+        if (x < lx || x > lx + container.width || y < ly || y > ly + container.height) return null
+
+        if (container is WebView) return container
+        if (container is ViewGroup) {
+            for (i in container.childCount - 1 downTo 0) {
+                val hit = findWebViewAt(container.getChildAt(i), x, y)
+                if (hit != null) return hit
+            }
+        }
+        return null
     }
 
     private fun describeView(v: View): String {
@@ -3089,11 +3440,18 @@ class TagOverlayController(
                     pushMatchClickLog(rule.label, "NO_TARGET", "Lock target button", mMs)
                     return false
                 }
-                if (!allowBypassLocks && clickerPrefs.roundOnce && firedThisRound) {
-                    pushMatchClickLog(rule.label, "1x/R", "Blocked by 1×/R lock", mMs)
-                    return false
-                }
                 val now = SystemClock.elapsedRealtime()
+                if (!allowBypassLocks && clickerPrefs.roundOnce && firedThisRound) {
+                    // If a new round's tag arrives after a quiet gap (>= max(cooldown, 2500ms)),
+                    // auto-unlock so sites with unusual round-end events still click every round.
+                    val roundResetMs = max(clickerPrefs.cooldownMs, 2500L)
+                    if (now - lastClickAtMs >= roundResetMs) {
+                        firedThisRound = false
+                    } else {
+                        pushMatchClickLog(rule.label, "1x/R", "Blocked by 1×/R lock", mMs)
+                        return false
+                    }
+                }
                 if (!allowBypassLocks && now - lastClickAtMs < clickerPrefs.cooldownMs) {
                     pushMatchClickLog(rule.label, "CD", "Cooldown ${clickerPrefs.cooldownMs}ms", mMs)
                     return false
@@ -3135,30 +3493,14 @@ class TagOverlayController(
             return false
         }
         val c0 = System.nanoTime()
-        val hitView = lockedViewRef?.get()?.takeIf { it.isAttachedToWindow && it.isShown }
-            ?: findClickableAt(root, tgt.x, tgt.y)?.also { lockedViewRef = WeakReference(it) }
+        val hitView = lockedViewRef?.get()?.takeIf { it.isAttachedToWindow && it.isShown && it !is WebView }
+            ?: if (tgt.mode == "view") findClickableAt(root, tgt.x, tgt.y)?.also { lockedViewRef = WeakReference(it) } else null
 
         val dispatchOk = runCatching {
-            if (hitView != null && tgt.mode == "view") {
+            if (hitView != null && tgt.mode == "view" && hitView !is WebView) {
                 hitView.performClick()
             } else {
-                val rootLoc = IntArray(2)
-                root.getLocationOnScreen(rootLoc)
-                val now = SystemClock.uptimeMillis()
-                val target = findNonOverlayChild(tgt.x, tgt.y)
-                if (target != null) {
-                    val cLoc = IntArray(2)
-                    target.getLocationOnScreen(cLoc)
-                    val dx = tgt.x - (cLoc[0] - rootLoc[0])
-                    val dy = tgt.y - (cLoc[1] - rootLoc[1])
-                    val cd = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, dx, dy, 0)
-                    val cu = MotionEvent.obtain(now, now + 4L, MotionEvent.ACTION_UP, dx, dy, 0)
-                    target.dispatchTouchEvent(cd)
-                    target.dispatchTouchEvent(cu)
-                    cd.recycle()
-                    cu.recycle()
-                }
-                true
+                dispatchTouchTap(tgt.x, tgt.y)
             }
         }.getOrDefault(false)
 
@@ -3179,6 +3521,63 @@ class TagOverlayController(
         pushMatchClickLog(label, "CLICKED", "→ ${tgt.label}", totMs)
         mainHandler.post { flashTargetRing() }
         return true
+    }
+
+    /**
+     * Dispatches a genuine touchscreen ACTION_DOWN followed 24ms later by ACTION_UP
+     * directly to the deepest WebView (or non-overlay target view) at exact view-local coordinates.
+     * Calling webView.performClick() never clicks HTML/canvas buttons inside the webpage.
+     */
+    private fun dispatchTouchTap(x: Float, y: Float): Boolean {
+        val target = findWebViewAt(root, x, y) ?: findNonOverlayChild(x, y) ?: return false
+        val rootLoc = IntArray(2)
+        val cLoc = IntArray(2)
+        root.getLocationOnScreen(rootLoc)
+        target.getLocationOnScreen(cLoc)
+        val dx = (x - (cLoc[0] - rootLoc[0])).coerceIn(1f, max(1f, target.width - 1f))
+        val dy = (y - (cLoc[1] - rootLoc[1])).coerceIn(1f, max(1f, target.height - 1f))
+        val downTime = SystemClock.uptimeMillis()
+
+        val props = arrayOf(MotionEvent.PointerProperties().apply {
+            id = 0
+            toolType = MotionEvent.TOOL_TYPE_FINGER
+        })
+        val downCoords = arrayOf(MotionEvent.PointerCoords().apply {
+            this.x = dx
+            this.y = dy
+            pressure = 1f
+            size = 1f
+        })
+
+        val downEvent = MotionEvent.obtain(
+            downTime, downTime, MotionEvent.ACTION_DOWN,
+            1, props, downCoords, 0, 0, 1f, 1f, 0, 0,
+            InputDevice.SOURCE_TOUCHSCREEN, 0,
+        )
+        val handledDown = target.dispatchTouchEvent(downEvent)
+        downEvent.recycle()
+
+        // Post ACTION_UP slightly later so Chromium WebView processes DOWN before UP.
+        val targetRef = WeakReference(target)
+        mainHandler.postDelayed({
+            val v = targetRef.get() ?: return@postDelayed
+            if (!v.isAttachedToWindow) return@postDelayed
+            val upCoords = arrayOf(MotionEvent.PointerCoords().apply {
+                this.x = dx
+                this.y = dy
+                pressure = 0f
+                size = 1f
+            })
+            val upEvent = MotionEvent.obtain(
+                downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP,
+                1, props, upCoords, 0, 0, 1f, 1f, 0, 0,
+                InputDevice.SOURCE_TOUCHSCREEN, 0,
+            )
+            runCatching { v.dispatchTouchEvent(upEvent) }
+            upEvent.recycle()
+        }, 24L)
+
+        return handledDown || target is WebView
     }
 
     private fun findNonOverlayChild(x: Float, y: Float): View? {
@@ -3271,7 +3670,7 @@ class TagOverlayController(
         val existing = tagSnapshot.map { it.pattern.lowercase(Locale.ROOT) }.toSet()
         val freq = HashMap<String, Int>()
         snapshot.take(50).forEach { ex ->
-            pathOf(ex).split(Regex("[/?&=._-]+")).forEach { seg ->
+            pathOf(ex).split(PATH_SPLIT_RX).forEach { seg ->
                 if (seg.length in 3..18 && seg[0].isLetter()) {
                     val low = seg.lowercase(Locale.ROOT)
                     if (low !in existing && low !in setOf("http", "https", "html", "json", "true", "false")) {
@@ -3294,21 +3693,73 @@ class TagOverlayController(
         return false
     }
 
-    private fun runAutoScanHistory() {
-        val ordered = cachedExchanges.reversed()
-        val rounds = mutableListOf<RoundSnapshot>()
-        val cur = mutableListOf<ProxyExchange>()
-        for (ex in ordered) {
-            cur.add(ex)
-            if (isCrashMarker(ex)) {
-                rounds.add(RoundSnapshot(rounds.size + 1, cur.toList()))
-                cur.clear()
+    private fun scheduleAutoScanHistory() {
+        if (detached || worker.isShutdown) return
+        val snap = cachedExchanges.let { if (it.size > 180) it.take(180) else it }
+        val req = clickerPrefs.requiredRounds
+        val gen = ++scanJobGen
+        scanLoading = true
+        val submitted = runCatching {
+            worker.execute {
+                val ordered = snap.reversed()
+                val rounds = mutableListOf<RoundSnapshot>()
+                val cur = mutableListOf<ProxyExchange>()
+                for (ex in ordered) {
+                    if (gen != scanJobGen) return@execute
+                    cur.add(ex)
+                    if (isCrashMarker(ex)) {
+                        rounds.add(RoundSnapshot(rounds.size + 1, cur.toList()))
+                        cur.clear()
+                    }
+                }
+                if (cur.isNotEmpty()) rounds.add(RoundSnapshot(rounds.size + 1, cur.toList()))
+                val mode = if (rounds.size > 1) "marker" else "single"
+                val result = analyzeRounds(rounds, mode, req)
+                mainHandler.post {
+                    if (detached || gen != scanJobGen) return@post
+                    scanLoading = false
+                    scanResult = result
+                    candidateFilter = if (result.verifiedCount > 0) CandidateFilter.VERIFIED else CandidateFilter.ALL
+                    if (autoApplyTags) {
+                        val best = result.candidates.firstOrNull { it.verified } ?: result.candidates.firstOrNull { it.onceEveryRound }
+                        if (best != null && best.pattern.lowercase(Locale.ROOT) !in dismissedAutoPatterns &&
+                            tags.none { it.pattern.equals(best.pattern, ignoreCase = true) }
+                        ) {
+                            applyCandidate(best)
+                        }
+                    }
+                    if (isOpen && (activeTab == OverlayTab.AUTO || activeTab == OverlayTab.TAGS)) renderActiveTab()
+                }
             }
         }
-        if (cur.isNotEmpty()) rounds.add(RoundSnapshot(rounds.size + 1, cur.toList()))
-        val mode = if (rounds.size > 1) "marker" else "single"
-        scanResult = analyzeRounds(rounds, mode, clickerPrefs.requiredRounds)
-        candidateFilter = if ((scanResult?.verifiedCount ?: 0) > 0) CandidateFilter.VERIFIED else CandidateFilter.ALL
+        if (submitted.isFailure) scanLoading = false
+    }
+
+    private fun scheduleAnalyzeRounds(roundsSnap: List<RoundSnapshot>, mode: String, req: Int) {
+        if (detached || worker.isShutdown) return
+        val gen = ++scanJobGen
+        scanLoading = true
+        val submitted = runCatching {
+            worker.execute {
+                val result = analyzeRounds(roundsSnap, mode, req)
+                mainHandler.post {
+                    if (detached || gen != scanJobGen) return@post
+                    scanLoading = false
+                    scanResult = result
+                    candidateFilter = if (result.verifiedCount > 0) CandidateFilter.VERIFIED else CandidateFilter.ALL
+                    if (autoApplyTags) {
+                        val best = result.candidates.firstOrNull { it.verified }
+                        if (best != null && best.pattern.lowercase(Locale.ROOT) !in dismissedAutoPatterns &&
+                            tags.none { it.pattern.equals(best.pattern, ignoreCase = true) }
+                        ) {
+                            applyCandidate(best)
+                        }
+                    }
+                    if (isOpen && (activeTab == OverlayTab.AUTO || activeTab == OverlayTab.TAGS)) renderActiveTab()
+                }
+            }
+        }
+        if (submitted.isFailure) scanLoading = false
     }
 
     private fun analyzeRounds(rounds: List<RoundSnapshot>, mode: String, req: Int): RoundScanResult {

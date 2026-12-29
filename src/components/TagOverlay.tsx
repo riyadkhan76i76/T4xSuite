@@ -62,7 +62,10 @@ import {
   type NetAssetCategory,
   type PreCrashSequenceReport,
 } from '../lib/triggerTapAnalytics';
-import { trafficWorker } from '../lib/trafficWorkerClient';
+import {
+  trafficWorker,
+  type WorkerStatusSnapshot,
+} from '../lib/trafficWorkerClient';
 
 type MatchMode = TagMatchMode;
 type V5PanelTab = 'find' | 'seq' | 'deep' | 'dist' | 'hist' | 'ucmie';
@@ -513,6 +516,7 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
   const [lastTriggeredTag, setLastTriggeredTag] = useState<string | null>(null);
   const [clickFlash, setClickFlash] = useState(false);
   const [clickStatusNote, setClickStatusNote] = useState<{ kind: 'ok' | 'warn'; text: string } | null>(null);
+  const [workerStatus, setWorkerStatus] = useState<WorkerStatusSnapshot>(() => trafficWorker.getStatus());
 
   // TriggerTap v5.0 passive local analytics & Match-Click state
   const [autoArmOnAdd, setAutoArmOnAdd] = useState(true);
@@ -811,6 +815,15 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
       }
     }
 
+    // Feed live round recorder independently of instant trigger deduplication
+    if (watchingRounds) {
+      const toAdd = exchanges.filter((ex) => !seenRoundIdsRef.current.has(ex.id));
+      if (toAdd.length > 0) {
+        for (const ex of toAdd) seenRoundIdsRef.current.add(ex.id);
+        setActiveRoundExchanges((prev) => [...prev, ...toAdd]);
+      }
+    }
+
     const fresh: TrafficExchange[] = [];
     for (const ex of exchanges) {
       if (!seenTriggerIdsRef.current.has(ex.id)) {
@@ -826,15 +839,6 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
       setRoundLockedFired(false);
     }
 
-    // Feed live round recorder
-    if (watchingRounds) {
-      const toAdd = fresh.filter((ex) => !seenRoundIdsRef.current.has(ex.id));
-      if (toAdd.length > 0) {
-        for (const ex of toAdd) seenRoundIdsRef.current.add(ex.id);
-        setActiveRoundExchanges((prev) => [...prev, ...toAdd]);
-      }
-    }
-
     // Fast-path <1ms match + click when armed (even warns & logs if target not locked yet)
     if (!armedRef.current) return;
     for (const ex of fresh) {
@@ -844,21 +848,46 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
     }
   }, [exchanges, matchAndFire, watchingRounds]);
 
+  // Subscribe directly to live Web Worker status & zero-delay incoming signals (WS / HTTP / worker)
+  useEffect(() => {
+    const unsubStatus = trafficWorker.subscribeStatus((snap) => {
+      setWorkerStatus(snap);
+    });
+    const unsubSignals = trafficWorker.subscribeSignals((signal) => {
+      if (signal.resetRound && firedThisRoundRef.current) {
+        firedThisRoundRef.current = false;
+        setRoundLockedFired(false);
+      }
+      if (signal.id) {
+        if (seenTriggerIdsRef.current.has(signal.id)) return;
+        seenTriggerIdsRef.current.add(signal.id);
+      }
+      if (!armedRef.current || !signal.text) return;
+      matchAndFire(signal.text);
+    });
+    return () => {
+      unsubStatus();
+      unsubSignals();
+    };
+  }, [matchAndFire]);
+
   // Direct window event trigger + window.__t4xClicker bridge (0 React diff wait!)
   useEffect(() => {
     const onDirectSignal = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ text?: string; tag?: string; resetRound?: boolean }>).detail;
+      const detail = (ev as CustomEvent<{ id?: string; text?: string; tag?: string; resetRound?: boolean }>).detail;
+      const payloadText = String(detail?.text || detail?.tag || '');
       if (detail?.resetRound) {
         firedThisRoundRef.current = false;
         setRoundLockedFired(false);
       }
-      const payloadText = String(detail?.text || detail?.tag || '');
       if (!payloadText) return;
-      matchAndFire(payloadText);
+      trafficWorker.dispatchWsFrame(payloadText, detail?.id, Boolean(detail?.resetRound));
     };
     window.addEventListener('t4x:tag-signal', onDirectSignal);
     (window as unknown as Record<string, unknown>).__t4xClicker = {
       trigger: (text: string) => matchAndFire(String(text || '')),
+      pushWsMessage: (text: string, id?: string, resetRound = false) =>
+        trafficWorker.dispatchWsFrame(String(text || ''), id, resetRound),
       click: () => fireLockedClick('DIRECT'),
       resetRound: () => {
         firedThisRoundRef.current = false;
@@ -871,6 +900,7 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
         roundOnce: roundOnceRef.current,
         firedThisRound: firedThisRoundRef.current,
         compiledRules: compiledRulesRef.current.length,
+        worker: trafficWorker.getStatus(),
       }),
     };
     return () => {
@@ -1156,13 +1186,10 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
 
   useEffect(() => {
     const seq = ++analyticsSeqRef.current;
-    const timer = setTimeout(() => {
-      void trafficWorker.analyzeTags(exchanges, seqLookbackMs).then((res) => {
-        if (seq !== analyticsSeqRef.current) return;
-        setWorkerAnalytics(res);
-      });
-    }, 80);
-    return () => clearTimeout(timer);
+    void trafficWorker.analyzeTags(exchanges, seqLookbackMs).then((res) => {
+      if (seq !== analyticsSeqRef.current) return;
+      setWorkerAnalytics(res);
+    });
   }, [exchanges, seqLookbackMs]);
 
   const { liveDiscoveredTags, seqReport, crashMults, deepCandidates } = workerAnalytics;
@@ -1859,6 +1886,77 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
         >
           HIDE
         </button>
+      </div>
+
+      {/* Live Performance Status Badge */}
+      <div
+        role="status"
+        aria-live="polite"
+        data-testid="tag-overlay-perf-badge"
+        className="flex shrink-0 items-center justify-between gap-2 border-b border-red-500/30 bg-[#120407]/95 px-2.5 py-1.5 font-mono text-[9px]"
+      >
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span
+            className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${
+              workerStatus.state === 'busy'
+                ? 'animate-ping bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.9)]'
+                : workerStatus.state === 'active'
+                  ? 'animate-pulse bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]'
+                  : workerStatus.state === 'fallback'
+                    ? 'bg-amber-500 shadow-[0_0_6px_rgba(245,158,11,0.7)]'
+                    : 'bg-red-500'
+            }`}
+          />
+          <span
+            className={`truncate font-bold uppercase tracking-[0.12em] ${
+              workerStatus.state === 'active'
+                ? 'text-emerald-300'
+                : workerStatus.state === 'busy'
+                  ? 'text-amber-200'
+                  : workerStatus.state === 'fallback'
+                    ? 'text-amber-300'
+                    : 'text-red-300'
+            }`}
+          >
+            WORKER:{' '}
+            {workerStatus.state === 'active'
+              ? 'LIVE'
+              : workerStatus.state === 'busy'
+                ? 'BUSY'
+                : workerStatus.state === 'fallback'
+                  ? 'FALLBACK'
+                  : 'OFFLINE'}
+          </span>
+          {workerStatus.lastLatencyMs !== null && (
+            <span className="shrink-0 text-red-300/70">
+              ({workerStatus.lastLatencyMs.toFixed(2)}ms)
+            </span>
+          )}
+        </div>
+        <div
+          className="flex shrink-0 items-center gap-1 rounded border border-red-500/35 bg-black/65 px-1.5 py-0.5 font-bold"
+          title={
+            lastLatencyMs !== null
+              ? `Match: ${lastMatchMs?.toFixed(2) ?? '--'}ms · Click: ${lastClickMs?.toFixed(2) ?? '--'}ms`
+              : 'Waiting for first match + click'
+          }
+        >
+          <Zap className="h-2.5 w-2.5 text-red-400" />
+          <span className="text-red-400/80">Δt</span>
+          <span
+            className={
+              lastLatencyMs === null
+                ? 'text-red-200/75'
+                : lastLatencyMs < 5
+                  ? 'text-emerald-300'
+                  : lastLatencyMs < 25
+                    ? 'text-amber-300'
+                    : 'text-rose-300'
+            }
+          >
+            {lastLatencyMs !== null ? `${lastLatencyMs.toFixed(2)} ms` : '-- ms'}
+          </span>
+        </div>
       </div>
 
       {/* Status Strip */}
