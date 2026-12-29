@@ -801,7 +801,7 @@ class TagOverlayController(
                 panel.y = panelY.coerceIn(max(safeTop + dp(6), dp(6)).toFloat(), maxY)
             } else {
                 panel.x = ((parent.width - w) / 2f).coerceAtLeast(dp(8).toFloat())
-                panel.y = (parent.height - h - dp(86) - safeBottom).coerceAtLeast((safeTop + dp(12)).toFloat())
+                panel.y = (parent.height - h - dp(86) - safeBottom).toFloat().coerceAtLeast((safeTop + dp(12)).toFloat())
             }
         }
         recomputeMatches()
