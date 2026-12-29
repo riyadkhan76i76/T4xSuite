@@ -113,6 +113,7 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
     private var aiSessionState = AiSessionState()
     private var aiBridge = AiActivityBridge()
     private var aiController: AiWindowController? = null
+    private var tagOverlay: TagOverlayController? = null
     private var browserStatus: TextView? = null
     private var browserProxyStatus: TextView? = null
     private enum class SearchEngine(val label: String, val icon: String, val searchUrl: String) {
@@ -222,7 +223,7 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
     private val renderPending = java.util.concurrent.atomic.AtomicBoolean(false)
     private val renderUpdate = Runnable {
         renderPending.set(false)
-        if (!isFinishing && !isDestroyed) { render(); updateLiveSitemap() }
+        if (!isFinishing && !isDestroyed) { render(); updateLiveSitemap(); tagOverlay?.onExchangesUpdated() }
     }
     private var browserButton: TextView? = null
     private var proxyTab: TextView? = null
@@ -480,6 +481,7 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
 
     @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
     override fun onBackPressed() {
+        if (tagOverlay?.handleBack() == true) return
         if (aiController?.handleBack() == true) return
         if (hubController?.handleBack() == true) return
         if (route != Route.BROWSER) select(Route.BROWSER)
@@ -493,6 +495,8 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
         cancelBrowserFireReset()
         hubController?.close()
         hubController = null
+        tagOverlay?.detachUi()
+        tagOverlay = null
         aiController?.detachUi()
         aiController = null
         aiBridge.detach(this)
@@ -1145,6 +1149,7 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
         page.requestApplyInsets()
         select(Route.BROWSER)
         aiController = AiWindowController(this, wallpaperHost, aiBridge, aiSessionState)
+        tagOverlay = TagOverlayController(this, wallpaperHost, ::aiHistoryRows, ::aiHistoryRead, ::openRepeaterDraft)
     }
 
     private fun setBrowserBackground(view: WebView?, url: String?) {
@@ -3281,6 +3286,7 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
         if (requestCode == HubUiController.SAVE_TEXT_REQUEST) { hubController?.onSaveDocumentResult(resultCode, data); return }
         if (requestCode == HubUiController.WORDLIST_REQUEST) { hubController?.onWordlistDocumentResult(resultCode, data); return }
         if (requestCode == 6201) { receiveWordlist(resultCode, data); return }
+        if (requestCode == TagOverlayController.PICK_FILE_REQUEST) { tagOverlay?.onDocumentResult(resultCode, data); return }
         historyController.onDocumentResult(requestCode, resultCode, data)
     }
 
