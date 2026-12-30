@@ -193,6 +193,9 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
     private var interceptRulesButton: TextView? = null
     private var dropAllButton: TextView? = null
     private var forwardAllButton: TextView? = null
+    private enum class PauseFilter { ALL, REQUEST, RESPONSE }
+    private var pauseFilter = PauseFilter.ALL
+    private val pauseFilterButtons = linkedMapOf<PauseFilter, TextView>()
     private val pauseCards = linkedMapOf<String, LinearLayout>()
     private var proxyCard: LinearLayout? = null
     private var matchReplaceRows: LinearLayout? = null
@@ -2467,6 +2470,24 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
         request.addView(queue, layout(top = 12))
         queueLabel = text("No paused traffic", 12, p.secondary).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
         request.addView(queueLabel, layout(top = 4))
+        pauseFilterButtons.clear()
+        val filterRow = liquid.row()
+        listOf(
+            PauseFilter.ALL to "All (0)",
+            PauseFilter.REQUEST to "↑ Request (0)",
+            PauseFilter.RESPONSE to "↓ Response (0)"
+        ).forEachIndexed { idx, (filter, label) ->
+            val btn = liquid.cardTextButton(label) {
+                pauseFilter = filter
+                applyPauseFilter(proxy.pending().size, proxy.pendingResponses().size)
+            }
+            liquid.styleCardTextButton(btn, selected = filter == pauseFilter)
+            pauseFilterButtons[filter] = btn
+            filterRow.addView(btn, LinearLayout.LayoutParams(0, CONTENT, 1f).apply {
+                if (idx > 0) marginStart = dp(6)
+            })
+        }
+        request.addView(filterRow, layout(top = 8))
         pausedRows = liquid.column()
         pauseCards.clear()
         request.addView(pausedRows, layout())
@@ -4640,6 +4661,27 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
         }
         queueLabel?.text = if (active.isEmpty()) "No paused traffic · Enable interception in Config" else
             "${requests.size} request(s) · ${responses.size} response(s) paused"
+        applyPauseFilter(requests.size, responses.size)
+    }
+
+    private fun applyPauseFilter(requestCount: Int, responseCount: Int) {
+        val total = requestCount + responseCount
+        pauseFilterButtons.forEach { (filter, button) ->
+            button.text = when (filter) {
+                PauseFilter.ALL -> "All ($total)"
+                PauseFilter.REQUEST -> "↑ Request ($requestCount)"
+                PauseFilter.RESPONSE -> "↓ Response ($responseCount)"
+            }
+            liquid.styleCardTextButton(button, selected = pauseFilter == filter)
+        }
+        pauseCards.forEach { (key, card) ->
+            val isResp = key.startsWith("response:")
+            card.visibility = when (pauseFilter) {
+                PauseFilter.ALL -> View.VISIBLE
+                PauseFilter.REQUEST -> if (!isResp) View.VISIBLE else View.GONE
+                PauseFilter.RESPONSE -> if (isResp) View.VISIBLE else View.GONE
+            }
+        }
     }
 
     /** Display only: never shorten the capture or raw editor/Forward input. */
@@ -4679,11 +4721,74 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
             val match = sepRegex.find(text) ?: return text to ""
             return text.substring(0, match.range.first) to text.substring(match.range.last + 1)
         }
+        fun prettyJsonText(text: String): String {
+            val trimmed = text.trim()
+            if (trimmed.isEmpty() || trimmed.length > 262_144) return text
+            return when {
+                trimmed.startsWith("{") -> runCatching { org.json.JSONObject(trimmed).toString(2) }.getOrDefault(text)
+                trimmed.startsWith("[") -> runCatching { org.json.JSONArray(trimmed).toString(2) }.getOrDefault(text)
+                else -> text
+            }
+        }
+        fun formatJsonBody(text: String): CharSequence {
+            val trimmed = text.trim()
+            if (!(trimmed.startsWith("{") || trimmed.startsWith("[")) || text.length > 64_000) return text
+            val out = SpannableStringBuilder(text)
+            val tokenRegex = Regex("\"(?:\\\\.|[^\"\\\\])*\"|-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?|\\b(?:true|false|null)\\b")
+            for (m in tokenRegex.findAll(text)) {
+                val token = m.value
+                val color = when {
+                    token.startsWith("\"") -> {
+                        var next = m.range.last + 1
+                        while (next < text.length && text[next].isWhitespace()) next++
+                        if (next < text.length && text[next] == ':') 0xFFD6B56D.toInt() else 0xFF76C182.toInt()
+                    }
+                    token == "true" || token == "false" || token == "null" -> 0xFFCE75A6.toInt()
+                    else -> 0xFFE0B170.toInt()
+                }
+                out.setSpan(ForegroundColorSpan(color), m.range.first, m.range.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            return out
+        }
+        fun formatHeadersPreview(head: String): CharSequence {
+            val lines = head.split(Regex("\r?\n"))
+            val out = SpannableStringBuilder()
+            lines.forEachIndexed { index, line ->
+                if (index > 0) out.append('\n')
+                val start = out.length
+                out.append(line)
+                if (index == 0) {
+                    out.setSpan(ForegroundColorSpan(colors().gold), start, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                } else {
+                    val colon = line.indexOf(':')
+                    if (colon > 0) {
+                        out.setSpan(ForegroundColorSpan(0xFF76C182.toInt()), start, start + colon, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
+                }
+            }
+            return out
+        }
+        fun countHeaders(head: String): Int = head.split(Regex("\r?\n")).drop(1).count { it.contains(':') }
+
         val bodyBadge = text("", 11, colors().secondary).apply {
             setSingleLine(true)
             ellipsize = TextUtils.TruncateAt.END
         }
         card.addView(bodyBadge, layout(top = 4))
+
+        var activeView = 0 // 0 = Raw, 1 = Headers, 2 = Body
+        var isEditing = false
+        var userPickedTab = false
+        val tabRaw = liquid.cardTextButton("Raw") {}
+        val tabHeaders = liquid.cardTextButton("Headers") {}
+        val tabBody = liquid.cardTextButton("Body") {}
+        val tabRow = liquid.row().apply {
+            addView(tabRaw, LinearLayout.LayoutParams(0, CONTENT, 1f))
+            addView(tabHeaders, LinearLayout.LayoutParams(0, CONTENT, 1f).apply { marginStart = dp(6) })
+            addView(tabBody, LinearLayout.LayoutParams(0, CONTENT, 1f).apply { marginStart = dp(6) })
+        }
+        card.addView(tabRow, layout(top = 8))
+
         val previewText = text(if (response) "Loading response…" else raw, 12, colors().foreground).apply {
             typeface = Typeface.MONOSPACE
             setTextIsSelectable(true)
@@ -4693,61 +4798,110 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
             isFillViewport = false
             addView(previewText, ViewGroup.LayoutParams(MATCH, CONTENT))
         }
+        val headersPreviewText = text("", 12, colors().foreground).apply {
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+        }
+        val headersPreview = ScrollView(this).apply {
+            isFillViewport = false
+            addView(headersPreviewText, ViewGroup.LayoutParams(MATCH, CONTENT))
+            visibility = View.GONE
+        }
+        val bodyPreviewText = text("", 12, colors().foreground).apply {
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+        }
+        val bodyPreview = ScrollView(this).apply {
+            isFillViewport = false
+            addView(bodyPreviewText, ViewGroup.LayoutParams(MATCH, CONTENT))
+            visibility = View.GONE
+        }
         card.addView(preview, LinearLayout.LayoutParams(MATCH, dp(160)).apply { topMargin = dp(8) })
+        card.addView(headersPreview, LinearLayout.LayoutParams(MATCH, dp(180)).apply { topMargin = dp(8) })
+        card.addView(bodyPreview, LinearLayout.LayoutParams(MATCH, dp(200)).apply { topMargin = dp(8) })
+
         val editor = EditText(this).apply {
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             liquid.editor(this)
             setText(if (response) "" else raw)
-            minLines = 5; maxLines = 8
+            minLines = 7; maxLines = 14
             contentDescription = if (response) "Paused response editor" else "Paused raw request editor"
             LiquidMotion.watch(this)
             visibility = View.GONE
         }
         var initialEditorText = editor.text.toString()
         var projection: HttpMessageEditor.ResponseProjection? = null
-        val initialBody = if (response) "" else splitMessage(raw).second
-        val bodyLabel = text(if (response) "Response Body" else "Request Body", 11, colors().gold).apply {
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        }
-        val bodyCount = text("", 11, colors().secondary)
-        val bodyHeader = LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            addView(bodyLabel, LinearLayout.LayoutParams(0, CONTENT, 1f))
-            addView(bodyCount, LinearLayout.LayoutParams(CONTENT, CONTENT))
+        val (initialHead, initialBody) = if (response) ("" to "") else splitMessage(raw)
+        val headersEditor = EditText(this).apply {
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            liquid.editor(this)
+            hint = "Start line and HTTP headers"
+            setText(initialHead)
+            minLines = 6; maxLines = 12
+            contentDescription = if (response) "Paused response headers editor" else "Paused request headers editor"
+            LiquidMotion.watch(this)
+            visibility = View.GONE
         }
         val bodyEditor = EditText(this).apply {
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             liquid.editor(this)
-            hint = if (response) "Edit response body content" else "Add or edit request body content"
+            hint = if (response) "Edit response body content" else "No request body for ${exchange.method}. Server body appears in ↓ Response."
             setText(initialBody)
-            minLines = 3; maxLines = 10
+            minLines = 6; maxLines = 14
             contentDescription = if (response) "Paused response body editor" else "Paused request body editor"
             LiquidMotion.watch(this)
-        }
-        val bodySection = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(bodyHeader, layout())
-            addView(bodyEditor, layout(top = 4))
             visibility = View.GONE
         }
-        fun updateBodyMeta(bodyText: String) {
+        card.addView(editor, layout(top = 8))
+        card.addView(headersEditor, layout(top = 8))
+        card.addView(bodyEditor, layout(top = 8))
+
+        fun applyTabState() {
+            liquid.styleCardTextButton(tabRaw, selected = activeView == 0)
+            liquid.styleCardTextButton(tabHeaders, selected = activeView == 1)
+            liquid.styleCardTextButton(tabBody, selected = activeView == 2)
+            preview.visibility = if (!isEditing && activeView == 0) View.VISIBLE else View.GONE
+            headersPreview.visibility = if (!isEditing && activeView == 1) View.VISIBLE else View.GONE
+            bodyPreview.visibility = if (!isEditing && activeView == 2) View.VISIBLE else View.GONE
+            editor.visibility = if (isEditing && activeView == 0) View.VISIBLE else View.GONE
+            headersEditor.visibility = if (isEditing && activeView == 1) View.VISIBLE else View.GONE
+            bodyEditor.visibility = if (isEditing && activeView == 2) View.VISIBLE else View.GONE
+        }
+
+        fun updateMessageViews(headText: String, bodyText: String) {
             val charset = if (response && projection?.decoded == true) Charsets.UTF_8 else Charsets.ISO_8859_1
             val bytes = bodyText.toByteArray(charset).size
-            bodyCount.text = "$bytes B"
+            val hdrCount = countHeaders(headText)
+            tabHeaders.text = if (hdrCount > 0) "Headers ($hdrCount)" else "Headers"
+            tabBody.text = if (bytes > 0) "Body ($bytes B)" else "Body"
+            headersPreviewText.text = formatHeadersPreview(headText)
             if (bytes > 0) {
+                val pretty = prettyJsonText(bodyText)
+                bodyPreviewText.text = formatJsonBody(pretty)
+                bodyPreviewText.setTextColor(colors().foreground)
                 bodyBadge.text = if (response) "Response body · $bytes B" else "Request body · $bytes B"
                 bodyBadge.setTextColor(colors().gold)
             } else {
-                bodyBadge.text = if (response) "Empty response body · 0 B" else "Headers only · 0 B body (add body in Edit)"
+                bodyPreviewText.text = if (response) "Empty response body (0 B)."
+                else "No request body (${exchange.method} request).\n\nThe server's JSON/HTML body arrives in ↓ Response · Pending cards after forwarding this request."
+                bodyPreviewText.setTextColor(colors().secondary)
+                bodyBadge.text = if (response) "Empty response body · 0 B" else "Headers only · 0 B body (see ↓ Response for server body)"
                 bodyBadge.setTextColor(colors().secondary)
             }
         }
+
+        tabRaw.setOnClickListener { userPickedTab = true; activeView = 0; applyTabState() }
+        tabHeaders.setOnClickListener { userPickedTab = true; activeView = 1; applyTabState() }
+        tabBody.setOnClickListener { userPickedTab = true; activeView = 2; applyTabState() }
+
         if (response) {
             bodyBadge.text = "Loading response body…"
-            bodyCount.text = "…"
+            bodyPreviewText.text = "Loading response body…"
         } else {
-            updateBodyMeta(initialBody)
+            updateMessageViews(initialHead, initialBody)
         }
+        applyTabState()
+
         var syncingMessage = false
         editor.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -4755,9 +4909,26 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
             override fun afterTextChanged(s: Editable?) {
                 if (syncingMessage) return
                 syncingMessage = true
-                val body = splitMessage(s?.toString().orEmpty()).second
-                if (bodyEditor.text.toString() != body) bodyEditor.setText(body)
-                updateBodyMeta(body)
+                val (h, b) = splitMessage(s?.toString().orEmpty())
+                if (headersEditor.text.toString() != h) headersEditor.setText(h)
+                if (bodyEditor.text.toString() != b) bodyEditor.setText(b)
+                updateMessageViews(h, b)
+                syncingMessage = false
+            }
+        })
+        headersEditor.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                if (syncingMessage) return
+                syncingMessage = true
+                val nextHead = s?.toString().orEmpty()
+                val currentRaw = editor.text.toString()
+                val currentBody = splitMessage(currentRaw).second
+                val sep = if ("\r\n" in nextHead || "\r\n" in currentRaw) "\r\n\r\n" else "\n\n"
+                val combined = nextHead + sep + currentBody
+                if (currentRaw != combined) editor.setText(combined)
+                updateMessageViews(nextHead, currentBody)
                 syncingMessage = false
             }
         })
@@ -4773,19 +4944,15 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
                 val sep = if ("\r\n" in head) "\r\n\r\n" else "\n\n"
                 val combined = head + sep + nextBody
                 if (currentRaw != combined) editor.setText(combined)
-                updateBodyMeta(nextBody)
+                updateMessageViews(head, nextBody)
                 syncingMessage = false
             }
         })
-        card.addView(editor, layout(top = 8))
-        card.addView(bodySection, layout(top = 8))
         val error = text("", 12, colors().error).apply { visibility = View.GONE; accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
         card.addView(error, layout(top = 5))
         val edit = liquid.cardTextButton("Edit") {
-            val editing = editor.visibility != View.VISIBLE
-            preview.visibility = if (editing) View.GONE else View.VISIBLE
-            LiquidMotion.expand(editor, editing)
-            LiquidMotion.expand(bodySection, editing)
+            isEditing = !isEditing
+            applyTabState()
         }
         if (response) {
             edit.isEnabled = false
@@ -4799,23 +4966,32 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
                         previewText.text = it.preview
                         editor.setText(it.editorText)
                         initialEditorText = editor.text.toString()
-                        val loadedBody = splitMessage(it.editorText).second
-                        bodyEditor.setText(loadedBody)
-                        updateBodyMeta(loadedBody)
+                        val (loadedHead, loadedBody) = splitMessage(it.editorText)
+                        headersEditor.setText(loadedHead)
+                        val displayBody = prettyJsonText(loadedBody)
+                        bodyEditor.setText(if (loadedBody.isNotEmpty() && displayBody != loadedBody) displayBody else loadedBody)
+                        updateMessageViews(loadedHead, loadedBody)
                         if (!it.editable) {
                             editor.keyListener = null; editor.setTextIsSelectable(true)
+                            headersEditor.keyListener = null; headersEditor.setTextIsSelectable(true)
                             bodyEditor.keyListener = null; bodyEditor.setTextIsSelectable(true)
                         }
                         syncingMessage = false
+                        if (!userPickedTab && loadedBody.isNotEmpty()) {
+                            activeView = 2
+                            applyTabState()
+                        }
                         edit.isEnabled = true
                     }.onFailure {
                         previewText.text = "Response display unavailable. Forward preserves the original response."
                         bodyBadge.text = "Response body unavailable"
+                        bodyPreviewText.text = "Response body unavailable. Forward preserves the original response."
                     }
                 }
             } } catch (_: java.util.concurrent.RejectedExecutionException) {
                 previewText.text = "Response display busy. Forward preserves the original response."
                 bodyBadge.text = "Response body busy"
+                bodyPreviewText.text = "Response body busy. Forward preserves the original response."
             }
         }
         val forwardButton = liquid.cardTextButton("Forward", primary = true) {
