@@ -2937,7 +2937,8 @@ class LocalProxy(private val listener: Listener, spoolDirectory: java.io.File? =
             }
             paused?.let { request ->
                 changed(row, spoolRequest = false)
-                val decision = withInterceptionTimeout(client) {
+                // H2 workers wait on CompletableFuture, not socket reads; do not overwrite the shared 25ms reader poll.
+                val decision = run {
                     listener.waiting(request)
                     request.await()
                 }
@@ -3187,11 +3188,10 @@ class LocalProxy(private val listener: Listener, spoolDirectory: java.io.File? =
             }
             onHeadersSent()
             val decision = try {
-                withInterceptionTimeout(client) {
-                    listener.waiting(paused)
-                    changed(row, spoolResponse = false)
-                    paused.await()
-                }
+                // H2 workers wait on CompletableFuture, not socket reads; do not overwrite the shared 25ms reader poll.
+                listener.waiting(paused)
+                changed(row, spoolResponse = false)
+                paused.await()
             } finally { removePendingResponse(paused) }
             when (decision) {
                 is ResponseDecision.Forward -> {

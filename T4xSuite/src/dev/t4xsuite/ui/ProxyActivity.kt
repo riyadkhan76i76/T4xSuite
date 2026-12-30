@@ -225,6 +225,16 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
     private val historyController = HistoryUiController(HistoryHost())
     private val sessionAlive = java.util.concurrent.atomic.AtomicBoolean(true)
     private val renderPending = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val waitingSwitchPending = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var lastPauseFilterKey: String? = null
+    private val interceptWorker = java.util.concurrent.ThreadPoolExecutor(1, 2, 15L, java.util.concurrent.TimeUnit.SECONDS,
+        java.util.concurrent.ArrayBlockingQueue<Runnable>(32), { r -> Thread(r, "t4xsuite-intercept").apply { isDaemon = true } }).apply {
+        allowCoreThreadTimeOut(true)
+    }
+    private val caWorker = java.util.concurrent.ThreadPoolExecutor(1, 1, 15L, java.util.concurrent.TimeUnit.SECONDS,
+        java.util.concurrent.ArrayBlockingQueue<Runnable>(4), { r -> Thread(r, "t4xsuite-ca").apply { isDaemon = true } }).apply {
+        allowCoreThreadTimeOut(true)
+    }
     private val renderUpdate = Runnable {
         renderPending.set(false)
         if (!isFinishing && !isDestroyed) {
@@ -477,15 +487,44 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
         runCatching { web?.onResume() }
         runCatching { aboutWeb?.onResume() }
         hubController?.onResume()
-        refreshCaState()
+        refreshCaStateAsync()
         render()
         maybeCheckForAppUpdateOnEntry()
     }
 
     private fun refreshCaState() {
-        val identity = if (caVault.exists()) runCatching { caVault.load() }.getOrNull() else null
+        val identity = runCatching { caVault.load() }.getOrNull()
         hasCa = identity != null
         caInstalled = identity != null && caVault.isCaInstalledInUserStore(identity.certificate)
+    }
+
+    private fun refreshCaStateAsync() {
+        if (!sessionAlive.get()) return
+        try {
+            caWorker.execute {
+                val identity = runCatching { caVault.load() }.getOrNull()
+                val nextHasCa = identity != null
+                val nextInstalled = identity != null && caVault.isCaInstalledInUserStore(identity.certificate)
+                main.post {
+                    if (!sessionAlive.get() || isFinishing || isDestroyed) return@post
+                    if (hasCa != nextHasCa || caInstalled != nextInstalled) {
+                        hasCa = nextHasCa
+                        caInstalled = nextInstalled
+                        caState?.apply {
+                            text = when {
+                                hasCa && caInstalled -> "CA stored & installed in Android"
+                                hasCa -> "CA stored locally · Not installed in Android Settings"
+                                else -> "No local CA · HTTPS inspection unavailable"
+                            }
+                            setTextColor(if (hasCa && caInstalled) colors().success else colors().gold)
+                        }
+                        caExportButton?.text = if (hasCa) "Export CA certificate" else "Generate CA"
+                    }
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            // An identical CA refresh is already queued.
+        }
     }
 
     override fun onPause() {
@@ -569,6 +608,8 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
         wordlistReceiver = null
         runCatching { wordlistStream.getAndSet(null)?.close() }
         searchWorker.shutdownNow(); toolWorker.shutdownNow()
+        interceptWorker.shutdownNow()
+        caWorker.shutdownNow()
         targetAppPicker?.dismiss()
         toolDialogs.toList().forEach { it.dismiss() }; toolDialogs.clear()
         appUpdateDialog = null
@@ -585,12 +626,28 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
     override fun changed() {
         if (sessionAlive.get() && renderPending.compareAndSet(false, true)) main.postDelayed(renderUpdate, 50L)
     }
-    override fun waiting(request: InterceptedRequest) = main.post {
-        if (!isFinishing && !isDestroyed && request.isPending) { selectProxySection(ProxySection.REQUEST); select(Route.PROXY) }
-    }.let { }
-    override fun waiting(response: InterceptedResponse) = main.post {
-        if (!isFinishing && !isDestroyed && response.isPending) { selectProxySection(ProxySection.REQUEST); select(Route.PROXY) }
-    }.let { }
+    override fun waiting(request: InterceptedRequest) {
+        if (!sessionAlive.get()) return
+        if (!waitingSwitchPending.compareAndSet(false, true)) { changed(); return }
+        main.post {
+            waitingSwitchPending.set(false)
+            if (!isFinishing && !isDestroyed && request.isPending) {
+                if (route == Route.PROXY && proxySection == ProxySection.REQUEST) changed()
+                else { selectProxySection(ProxySection.REQUEST); select(Route.PROXY) }
+            }
+        }
+    }
+    override fun waiting(response: InterceptedResponse) {
+        if (!sessionAlive.get()) return
+        if (!waitingSwitchPending.compareAndSet(false, true)) { changed(); return }
+        main.post {
+            waitingSwitchPending.set(false)
+            if (!isFinishing && !isDestroyed && response.isPending) {
+                if (route == Route.PROXY && proxySection == ProxySection.REQUEST) changed()
+                else { selectProxySection(ProxySection.REQUEST); select(Route.PROXY) }
+            }
+        }
+    }
 
     private fun build() {
         val p = colors()
@@ -4727,6 +4784,9 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
 
     private fun applyPauseFilter(requestCount: Int, responseCount: Int) {
         val total = requestCount + responseCount
+        val filterKey = "${pauseFilter.ordinal}:$requestCount:$responseCount:${pauseCards.size}"
+        if (lastPauseFilterKey == filterKey) return
+        lastPauseFilterKey = filterKey
         pauseFilterButtons.forEach { (filter, button) ->
             button.text = when (filter) {
                 PauseFilter.ALL -> "All ($total)"
@@ -4737,11 +4797,12 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
         }
         pauseCards.forEach { (key, card) ->
             val isResp = key.startsWith("response:")
-            card.visibility = when (pauseFilter) {
+            val nextVis = when (pauseFilter) {
                 PauseFilter.ALL -> View.VISIBLE
                 PauseFilter.REQUEST -> if (!isResp) View.VISIBLE else View.GONE
                 PauseFilter.RESPONSE -> if (isResp) View.VISIBLE else View.GONE
             }
+            if (card.visibility != nextVis) card.visibility = nextVis
         }
     }
 
@@ -4777,14 +4838,69 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
             ellipsize = TextUtils.TruncateAt.END
             setTextIsSelectable(true)
         }, layout(top = 8))
-        val sepRegex = Regex("\r?\n\r?\n")
+        val maxPreviewChars = 24_000
+        val maxSelectableChars = 12_000
+        val maxPrettyJsonChars = 48_000
+        val maxHighlightChars = 16_000
+        fun capPreview(value: String, limit: Int = maxPreviewChars): String {
+            if (value.length <= limit) return value
+            var end = limit
+            if (end > 0 && value[end - 1].isHighSurrogate() && value[end].isLowSurrogate()) end--
+            return value.substring(0, end) + "\n\n… (preview capped · Forward preserves full original)"
+        }
+        fun applyPreviewText(view: TextView, value: CharSequence) {
+            view.setTextIsSelectable(value.length <= maxSelectableChars)
+            view.text = value
+        }
         fun splitMessage(text: String): Pair<String, String> {
-            val match = sepRegex.find(text) ?: return text to ""
-            return text.substring(0, match.range.first) to text.substring(match.range.last + 1)
+            val crlf = text.indexOf("\r\n\r\n")
+            val lf = text.indexOf("\n\n")
+            return when {
+                crlf >= 0 && (lf < 0 || crlf < lf) -> text.substring(0, crlf) to text.substring(crlf + 4)
+                lf >= 0 -> text.substring(0, lf) to text.substring(lf + 2)
+                else -> text to ""
+            }
+        }
+        fun splitLines(text: String): List<String> {
+            if (text.isEmpty()) return emptyList()
+            val out = ArrayList<String>(16)
+            var start = 0
+            val len = text.length
+            var i = 0
+            while (i < len) {
+                val c = text[i]
+                if (c == '\r') {
+                    out.add(text.substring(start, i))
+                    if (i + 1 < len && text[i + 1] == '\n') i++
+                    start = i + 1
+                } else if (c == '\n') {
+                    out.add(text.substring(start, i))
+                    start = i + 1
+                }
+                i++
+            }
+            out.add(text.substring(start, len))
+            return out
+        }
+        fun utf8ByteCount(s: String): Int {
+            var bytes = 0
+            var i = 0
+            val n = s.length
+            while (i < n) {
+                val c = s[i].code
+                when {
+                    c < 0x80 -> bytes++
+                    c < 0x800 -> bytes += 2
+                    c in 0xD800..0xDBFF && i + 1 < n && s[i + 1].code in 0xDC00..0xDFFF -> { bytes += 4; i++ }
+                    else -> bytes += 3
+                }
+                i++
+            }
+            return bytes
         }
         fun prettyJsonText(text: String): String {
             val trimmed = text.trim()
-            if (trimmed.isEmpty() || trimmed.length > 262_144) return text
+            if (trimmed.isEmpty() || trimmed.length > maxPrettyJsonChars) return text
             return when {
                 trimmed.startsWith("{") -> runCatching { org.json.JSONObject(trimmed).toString(2) }.getOrDefault(text)
                 trimmed.startsWith("[") -> runCatching { org.json.JSONArray(trimmed).toString(2) }.getOrDefault(text)
@@ -4793,21 +4909,52 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
         }
         fun formatJsonBody(text: String): CharSequence {
             val trimmed = text.trim()
-            if (!(trimmed.startsWith("{") || trimmed.startsWith("[")) || text.length > 64_000) return text
+            if (!(trimmed.startsWith("{") || trimmed.startsWith("[")) || text.length > maxHighlightChars) return capPreview(text)
             val out = SpannableStringBuilder(text)
-            val tokenRegex = Regex("\"(?:\\\\.|[^\"\\\\])*\"|-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?|\\b(?:true|false|null)\\b")
-            for (m in tokenRegex.findAll(text)) {
-                val token = m.value
-                val color = when {
-                    token.startsWith("\"") -> {
-                        var next = m.range.last + 1
-                        while (next < text.length && text[next].isWhitespace()) next++
-                        if (next < text.length && text[next] == ':') 0xFFD6B56D.toInt() else 0xFF76C182.toInt()
+            val n = text.length
+            var i = 0
+            var spanCount = 0
+            while (i < n && spanCount < 1200) {
+                val c = text[i]
+                when {
+                    c == '"' -> {
+                        val start = i++
+                        while (i < n) {
+                            val ch = text[i]
+                            if (ch == '\\') { i += 2; continue }
+                            i++
+                            if (ch == '"') break
+                        }
+                        var next = i
+                        while (next < n && text[next].isWhitespace()) next++
+                        val color = if (next < n && text[next] == ':') 0xFFD6B56D.toInt() else 0xFF76C182.toInt()
+                        out.setSpan(ForegroundColorSpan(color), start, i.coerceAtMost(n), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        spanCount++
                     }
-                    token == "true" || token == "false" || token == "null" -> 0xFFCE75A6.toInt()
-                    else -> 0xFFE0B170.toInt()
+                    c == '-' || c in '0'..'9' -> {
+                        val start = i++
+                        while (i < n) {
+                            val ch = text[i]
+                            if (ch in '0'..'9' || ch == '.' || ch == 'e' || ch == 'E' || ch == '+' || ch == '-') i++
+                            else break
+                        }
+                        out.setSpan(ForegroundColorSpan(0xFFE0B170.toInt()), start, i, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        spanCount++
+                    }
+                    c == 't' && text.startsWith("true", i) && (i + 4 == n || !text[i + 4].isLetterOrDigit()) -> {
+                        out.setSpan(ForegroundColorSpan(0xFFCE75A6.toInt()), i, i + 4, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        i += 4; spanCount++
+                    }
+                    c == 'f' && text.startsWith("false", i) && (i + 5 == n || !text[i + 5].isLetterOrDigit()) -> {
+                        out.setSpan(ForegroundColorSpan(0xFFCE75A6.toInt()), i, i + 5, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        i += 5; spanCount++
+                    }
+                    c == 'n' && text.startsWith("null", i) && (i + 4 == n || !text[i + 4].isLetterOrDigit()) -> {
+                        out.setSpan(ForegroundColorSpan(0xFFCE75A6.toInt()), i, i + 4, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        i += 4; spanCount++
+                    }
+                    else -> i++
                 }
-                out.setSpan(ForegroundColorSpan(color), m.range.first, m.range.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
             return out
         }
@@ -4816,17 +4963,17 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
             bytes >= 1024 -> String.format(java.util.Locale.ROOT, "%.1f KB", bytes / 1024.0)
             else -> "$bytes B"
         }
-        fun bodyContentType(head: String): String = head.split(Regex("\r?\n")).drop(1)
+        fun bodyContentType(head: String): String = splitLines(head).drop(1)
             .firstOrNull { it.substringBefore(':').equals("Content-Type", true) }
             ?.substringAfter(':', "")?.substringBefore(';')?.trim()?.lowercase(java.util.Locale.ROOT).orEmpty()
-        fun hasContentEncoding(head: String): Boolean = head.split(Regex("\r?\n")).drop(1)
+        fun hasContentEncoding(head: String): Boolean = splitLines(head).drop(1)
             .any { it.substringBefore(':').equals("Content-Encoding", true) && it.substringAfter(':', "").trim().lowercase(java.util.Locale.ROOT) !in setOf("", "identity") }
         fun isBinaryContentType(type: String): Boolean =
             (type.startsWith("image/") && type != "image/svg+xml") || type.startsWith("audio/") || type.startsWith("video/") ||
                 type.startsWith("font/") || type in setOf("application/octet-stream", "application/pdf", "application/zip", "application/gzip", "application/wasm", "application/x-protobuf", "application/protobuf")
         fun looksBinaryText(value: String): Boolean {
             if (value.isEmpty()) return false
-            val sample = value.length.coerceAtMost(4096)
+            val sample = value.length.coerceAtMost(2048)
             var highControl = false
             for (i in 0 until sample) {
                 val c = value[i].code
@@ -4834,7 +4981,7 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
                 if (c in 127..159) highControl = true
             }
             if (!highControl) return false
-            val full = if (value.length <= 65_536) value else value.take(4096)
+            val full = if (value.length <= 8192) value else value.take(2048)
             var bytes = full.toByteArray(Charsets.ISO_8859_1)
             if (full.length < value.length) {
                 var end = bytes.size
@@ -4852,8 +4999,8 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
         }
         fun hexPreview(bytes: ByteArray): String {
             val alphabet = "0123456789ABCDEF"
-            val limit = minOf(bytes.size, 8 * 1024)
-            val out = StringBuilder()
+            val limit = minOf(bytes.size, 4 * 1024)
+            val out = StringBuilder(limit * 5)
             for (offset in 0 until limit step 16) {
                 out.append(offset.toString(16).padStart(8, '0')).append("  ")
                 for (i in 0..15) {
@@ -4875,7 +5022,9 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
             return out.toString()
         }
         fun decodeFormBody(body: String): String {
-            return body.split(Regex("[&\r\n]+")).filter { it.isNotEmpty() }.joinToString("\n") { pair ->
+            val capped = if (body.length > maxPreviewChars) body.substring(0, maxPreviewChars) else body
+            val parts = capped.split('&', '\r', '\n').filter { it.isNotEmpty() }.take(200)
+            val formatted = parts.joinToString("\n") { pair ->
                 val eq = pair.indexOf('=')
                 val k = if (eq >= 0) pair.substring(0, eq) else pair
                 val v = if (eq >= 0) pair.substring(eq + 1) else ""
@@ -4883,6 +5032,7 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
                 val dv = runCatching { java.net.URLDecoder.decode(v, "UTF-8") }.getOrDefault(v)
                 "$dk = $dv"
             }
+            return if (body.length > maxPreviewChars) "$formatted\n… (preview capped · Forward preserves full original)" else formatted
         }
         fun extractRequestQuery(headText: String): String {
             val fromTarget = exchange.target.substringAfter('?', "").substringBefore('#')
@@ -4892,13 +5042,13 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
             return reqTarget.substringAfter('?', "").substringBefore('#')
         }
         fun looksLikeFormPayload(text: String): Boolean {
-            if (text.length < 3 || text.length > 262_144) return false
+            if (text.length < 3 || text.length > 64_000) return false
             val trimmed = text.trim()
             if (trimmed.startsWith("{") || trimmed.startsWith("[") || trimmed.startsWith("<")) return false
             return trimmed.contains('=') && (trimmed.contains('&') || Regex("^[a-zA-Z0-9_.%+-]+=").containsMatchIn(trimmed))
         }
         fun formatHeadersPreview(head: String): CharSequence {
-            val lines = head.split(Regex("\r?\n"))
+            val lines = splitLines(capPreview(head, 16_000))
             val out = SpannableStringBuilder()
             lines.forEachIndexed { index, line ->
                 if (index > 0) out.append('\n')
@@ -4915,7 +5065,18 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
             }
             return out
         }
-        fun countHeaders(head: String): Int = head.split(Regex("\r?\n")).drop(1).count { it.contains(':') }
+        fun countHeaders(head: String): Int = splitLines(head).drop(1).count { it.contains(':') }
+        fun runDecodeAsync(task: () -> Unit, onBusy: () -> Unit) {
+            try {
+                toolWorker.execute(task)
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                try {
+                    interceptWorker.execute(task)
+                } catch (_: java.util.concurrent.RejectedExecutionException) {
+                    onBusy()
+                }
+            }
+        }
 
         val bodyBadge = text("", 11, colors().secondary).apply {
             setSingleLine(true)
@@ -4926,6 +5087,12 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
         var activeView = 0 // 0 = Raw, 1 = Headers, 2 = Body
         var isEditing = false
         var userPickedTab = false
+        var isDirty = false
+        var editorsPopulated = !response && raw.length <= maxPreviewChars
+        var cachedHead = if (response) "" else splitMessage(raw).first
+        var cachedBody = if (response) "" else splitMessage(raw).second
+        var pendingTextSync: Runnable? = null
+
         val tabRaw = liquid.cardTextButton("Raw") {}
         val tabHeaders = liquid.cardTextButton("Headers") {}
         val tabBody = liquid.cardTextButton("Body") {}
@@ -4936,9 +5103,9 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
         }
         card.addView(tabRow, layout(top = 8))
 
-        val previewText = text(if (response) "Loading response…" else raw, 12, colors().foreground).apply {
+        val previewText = text(if (response) "Loading response…" else if (raw.length > maxPreviewChars) capPreview(raw) else raw, 12, colors().foreground).apply {
             typeface = Typeface.MONOSPACE
-            setTextIsSelectable(true)
+            setTextIsSelectable(response || raw.length <= maxSelectableChars)
             contentDescription = if (response) "Paused response preview" else "Paused raw request preview"
         }
         val preview = ScrollView(this).apply {
@@ -4992,17 +5159,19 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
             LiquidMotion.watch(this)
             visibility = View.GONE
         }
-        var initialEditorText = editor.text.toString()
+        var initialEditorText = if (response) "" else raw
         var projection: HttpMessageEditor.ResponseProjection? = null
         var loadedDecodedPreview: String? = null
+        var loadedFormattedBody: CharSequence? = null
         var loadedIsBinary = false
         var loadedImageMeta: String? = null
-        val (initialHead, initialBody) = if (response) ("" to "") else splitMessage(raw)
+        var loadedBodyPretty: String? = null
+        val (initialHead, initialBody) = if (response) ("" to "") else (cachedHead to cachedBody)
         val headersEditor = EditText(this).apply {
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             liquid.editor(this)
             hint = "Start line and HTTP headers"
-            setText(initialHead)
+            setText(if (editorsPopulated) initialHead else "")
             minLines = 6; maxLines = 12
             contentDescription = if (response) "Paused response headers editor" else "Paused request headers editor"
             LiquidMotion.watch(this)
@@ -5012,7 +5181,7 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             liquid.editor(this)
             hint = if (response) "Edit response body content" else "No request body for ${exchange.method}. Server body appears in ↓ Response."
-            setText(initialBody)
+            setText(if (editorsPopulated) initialBody else "")
             minLines = 6; maxLines = 14
             contentDescription = if (response) "Paused response body editor" else "Paused request body editor"
             LiquidMotion.watch(this)
@@ -5035,13 +5204,13 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
         }
 
         fun updateMessageViews(headText: String, bodyText: String, useLoadedPreview: Boolean = false) {
-            val charset = if (response && projection?.decoded == true) Charsets.UTF_8 else Charsets.ISO_8859_1
-            val bytes = bodyText.toByteArray(charset).size
+            val isUtf8 = response && projection?.decoded == true
+            val bytes = if (isUtf8) utf8ByteCount(bodyText) else bodyText.length
             val sizeLabel = formatBodySize(bytes)
             val hdrCount = countHeaders(headText)
             tabHeaders.text = if (hdrCount > 0) "Headers ($hdrCount)" else "Headers"
             tabBody.text = if (bytes > 0) "Body ($sizeLabel)" else "Body"
-            headersPreviewText.text = formatHeadersPreview(headText)
+            applyPreviewText(headersPreviewText, formatHeadersPreview(headText))
             bodyDecodeNote.visibility = View.GONE
             if (bytes <= 0) {
                 bodyImage.visibility = View.GONE
@@ -5051,14 +5220,14 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
                     tabBody.text = "Query ($paramCount)"
                     bodyDecodeNote.text = "0 B HTTP body · ${exchange.method} sent payload in URL query string ($paramCount params)"
                     bodyDecodeNote.visibility = View.VISIBLE
-                    bodyPreviewText.text = decodeFormBody(query)
+                    applyPreviewText(bodyPreviewText, decodeFormBody(query))
                     bodyPreviewText.setTextColor(colors().foreground)
                     bodyBadge.text = "Query payload · $paramCount params (0 B body)"
                     bodyBadge.setTextColor(colors().gold)
                     return
                 }
-                bodyPreviewText.text = if (response) "Empty response body (0 B)."
-                else "No request body (${exchange.method} request).\n\nThe server's JSON/HTML body arrives in ↓ Response · Pending cards after forwarding this request."
+                applyPreviewText(bodyPreviewText, if (response) "Empty response body (0 B)."
+                else "No request body (${exchange.method} request).\n\nThe server's JSON/HTML body arrives in ↓ Response · Pending cards after forwarding this request.")
                 bodyPreviewText.setTextColor(colors().secondary)
                 bodyBadge.text = if (response) "Empty response body · 0 B" else "Headers only · 0 B body (see ↓ Response for server body)"
                 bodyBadge.setTextColor(colors().secondary)
@@ -5073,24 +5242,25 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
                     val rest = if (nl >= 0) previewBody.substring(nl + 1) else ""
                     bodyDecodeNote.text = listOfNotNull(loadedImageMeta, noteLine).joinToString("\n")
                     bodyDecodeNote.visibility = View.VISIBLE
-                    bodyPreviewText.text = rest
+                    applyPreviewText(bodyPreviewText, capPreview(rest))
                     bodyPreviewText.setTextColor(colors().foreground)
                     bodyBadge.text = loadedImageMeta ?: "Decoded binary/hex · $sizeLabel"
                     bodyBadge.setTextColor(colors().gold)
                     return
                 }
-                if (loadedIsBinary || isBinaryContentType(type) || looksBinaryText(previewBody)) {
-                    val rawBytes = bodyText.toByteArray(Charsets.ISO_8859_1)
+                if (loadedIsBinary || isBinaryContentType(type)) {
+                    val sample = if (bodyText.length > 4096) bodyText.substring(0, 4096) else bodyText
+                    val rawBytes = sample.toByteArray(Charsets.ISO_8859_1)
                     bodyDecodeNote.text = listOfNotNull(loadedImageMeta, "Binary content · hex view ($sizeLabel)").joinToString("\n")
                     bodyDecodeNote.visibility = View.VISIBLE
-                    bodyPreviewText.text = hexPreview(rawBytes)
+                    applyPreviewText(bodyPreviewText, hexPreview(rawBytes))
                     bodyPreviewText.setTextColor(colors().foreground)
                     bodyBadge.text = loadedImageMeta ?: "Binary response · $sizeLabel (hex)"
                     bodyBadge.setTextColor(colors().gold)
                     return
                 }
-                val pretty = prettyJsonText(previewBody)
-                bodyPreviewText.text = formatJsonBody(pretty)
+                val formatted = loadedFormattedBody ?: formatJsonBody(capPreview(prettyJsonText(previewBody)))
+                applyPreviewText(bodyPreviewText, formatted)
                 bodyPreviewText.setTextColor(colors().foreground)
                 val encTag = if (projection?.decoded == true) " · decoded" else ""
                 bodyBadge.text = "Response body · $sizeLabel$encTag"
@@ -5101,57 +5271,76 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
             if (!response && (type == "application/x-www-form-urlencoded" || (type.startsWith("text/plain") && looksLikeFormPayload(bodyText))) && !looksBinaryText(bodyText)) {
                 bodyDecodeNote.text = "Decoded form parameters · $sizeLabel (Edit shows raw payload)"
                 bodyDecodeNote.visibility = View.VISIBLE
-                bodyPreviewText.text = decodeFormBody(bodyText)
+                applyPreviewText(bodyPreviewText, decodeFormBody(bodyText))
                 bodyPreviewText.setTextColor(colors().foreground)
                 bodyBadge.text = "Request body · $sizeLabel (form)"
                 bodyBadge.setTextColor(colors().gold)
             } else if (!response && hasContentEncoding(headText)) {
-                val rawBytes = bodyText.toByteArray(Charsets.ISO_8859_1)
-                val inflated = runCatching {
-                    java.util.zip.GZIPInputStream(rawBytes.inputStream()).use { input ->
-                        val out = java.io.ByteArrayOutputStream()
-                        val buf = ByteArray(4096)
-                        while (out.size() < 262_144) {
-                            val n = input.read(buf, 0, minOf(buf.size, 262_144 - out.size()))
-                            if (n < 0) break
-                            out.write(buf, 0, n)
-                        }
-                        out.toByteArray().toString(Charsets.UTF_8)
-                    }
-                }.getOrNull()
-                if (inflated != null && !looksBinaryText(inflated)) {
-                    bodyDecodeNote.text = "Decoded compressed request body · $sizeLabel"
-                    bodyDecodeNote.visibility = View.VISIBLE
-                    bodyPreviewText.text = formatJsonBody(prettyJsonText(inflated))
-                    bodyBadge.text = "Request body · $sizeLabel (decoded)"
-                } else {
-                    bodyDecodeNote.text = "Encoded / binary request body · hex view ($sizeLabel)"
-                    bodyDecodeNote.visibility = View.VISIBLE
-                    bodyPreviewText.text = hexPreview(rawBytes)
-                    bodyBadge.text = "Request body · $sizeLabel (hex)"
-                }
-                bodyPreviewText.setTextColor(colors().foreground)
+                val cardKey = "request:${exchange.id}"
+                bodyDecodeNote.text = "Decoding compressed request body · $sizeLabel…"
+                bodyDecodeNote.visibility = View.VISIBLE
+                applyPreviewText(bodyPreviewText, "Decoding…")
+                bodyPreviewText.setTextColor(colors().secondary)
+                bodyBadge.text = "Request body · $sizeLabel (decoding)"
                 bodyBadge.setTextColor(colors().gold)
+                runDecodeAsync({
+                    val rawBytes = bodyText.toByteArray(Charsets.ISO_8859_1)
+                    val inflated = runCatching {
+                        java.util.zip.GZIPInputStream(rawBytes.inputStream()).use { input ->
+                            val out = java.io.ByteArrayOutputStream()
+                            val buf = ByteArray(4096)
+                            while (out.size() < 64_000) {
+                                val n = input.read(buf, 0, minOf(buf.size, 64_000 - out.size()))
+                                if (n < 0) break
+                                out.write(buf, 0, n)
+                            }
+                            out.toByteArray().toString(Charsets.UTF_8)
+                        }
+                    }.getOrNull()
+                    val isText = inflated != null && !looksBinaryText(inflated)
+                    val formatted: CharSequence = if (isText) formatJsonBody(capPreview(prettyJsonText(inflated!!)))
+                    else hexPreview(rawBytes)
+                    main.post {
+                        if (!sessionAlive.get() || pauseCards[cardKey] !== card || isEditing) return@post
+                        bodyDecodeNote.text = if (isText) "Decoded compressed request body · $sizeLabel"
+                        else "Encoded / binary request body · hex view ($sizeLabel)"
+                        bodyDecodeNote.visibility = View.VISIBLE
+                        applyPreviewText(bodyPreviewText, formatted)
+                        bodyPreviewText.setTextColor(colors().foreground)
+                        bodyBadge.text = if (isText) "Request body · $sizeLabel (decoded)"
+                        else "Request body · $sizeLabel (hex)"
+                        bodyBadge.setTextColor(colors().gold)
+                    }
+                }, {
+                    val sample = if (bodyText.length > 4096) bodyText.substring(0, 4096) else bodyText
+                    bodyDecodeNote.text = "Encoded / binary request body · hex view ($sizeLabel)"
+                    applyPreviewText(bodyPreviewText, hexPreview(sample.toByteArray(Charsets.ISO_8859_1)))
+                    bodyPreviewText.setTextColor(colors().foreground)
+                    bodyBadge.text = "Request body · $sizeLabel (hex)"
+                })
             } else if (isBinaryContentType(type) || looksBinaryText(bodyText)) {
-                val rawBytes = bodyText.toByteArray(charset)
+                val sample = if (bodyText.length > 4096) bodyText.substring(0, 4096) else bodyText
+                val rawBytes = sample.toByteArray(if (isUtf8) Charsets.UTF_8 else Charsets.ISO_8859_1)
                 bodyDecodeNote.text = "Binary content · hex view ($sizeLabel)"
                 bodyDecodeNote.visibility = View.VISIBLE
-                bodyPreviewText.text = hexPreview(rawBytes)
+                applyPreviewText(bodyPreviewText, hexPreview(rawBytes))
                 bodyPreviewText.setTextColor(colors().foreground)
                 bodyBadge.text = (if (response) "Response" else "Request") + " body · $sizeLabel (hex)"
                 bodyBadge.setTextColor(colors().gold)
             } else {
-                val decodedText = if (!response && bodyText.any { it.code in 128..255 }) {
+                val cappedBody = if (bodyText.length > maxPreviewChars) bodyText.substring(0, maxPreviewChars) else bodyText
+                val decodedText = if (!response && cappedBody.any { it.code in 128..255 }) {
                     runCatching {
-                        val b = bodyText.toByteArray(Charsets.ISO_8859_1)
+                        val b = cappedBody.toByteArray(Charsets.ISO_8859_1)
                         Charsets.UTF_8.newDecoder()
                             .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
                             .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
                             .decode(java.nio.ByteBuffer.wrap(b)).toString()
-                    }.getOrDefault(bodyText)
-                } else bodyText
-                val pretty = prettyJsonText(decodedText)
-                bodyPreviewText.text = formatJsonBody(pretty)
+                    }.getOrDefault(cappedBody)
+                } else cappedBody
+                val pretty = if (bodyText.length <= maxPrettyJsonChars) prettyJsonText(decodedText) else cappedBody
+                val display: CharSequence = if (bodyText.length > maxPreviewChars) capPreview(pretty) else formatJsonBody(pretty)
+                applyPreviewText(bodyPreviewText, display)
                 bodyPreviewText.setTextColor(colors().foreground)
                 bodyBadge.text = (if (response) "Response" else "Request") + " body · $sizeLabel"
                 bodyBadge.setTextColor(colors().gold)
@@ -5171,16 +5360,43 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
         applyTabState()
 
         var syncingMessage = false
+        fun ensureEditorsPopulated() {
+            if (editorsPopulated) return
+            editorsPopulated = true
+            syncingMessage = true
+            headersEditor.setText(cachedHead)
+            if (loadedIsBinary) {
+                bodyEditor.setText("")
+            } else {
+                bodyEditor.setText(loadedBodyPretty ?: cachedBody)
+            }
+            syncingMessage = false
+        }
+        fun scheduleViewSync(headText: String, bodyText: String) {
+            cachedHead = headText
+            cachedBody = bodyText
+            pendingTextSync?.let { main.removeCallbacks(it) }
+            val task = Runnable {
+                pendingTextSync = null
+                if (!sessionAlive.get() || card.parent == null) return@Runnable
+                updateMessageViews(cachedHead, cachedBody, useLoadedPreview = false)
+            }
+            pendingTextSync = task
+            main.postDelayed(task, 120L)
+        }
         editor.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
                 if (syncingMessage) return
                 syncingMessage = true
+                isDirty = true
                 val (h, b) = splitMessage(s?.toString().orEmpty())
-                if (headersEditor.text.toString() != h) headersEditor.setText(h)
-                if (!loadedIsBinary && bodyEditor.text.toString() != b) bodyEditor.setText(b)
-                updateMessageViews(h, b, useLoadedPreview = false)
+                if (editorsPopulated) {
+                    if (headersEditor.text.toString() != h) headersEditor.setText(h)
+                    if (!loadedIsBinary && bodyEditor.text.toString() != b) bodyEditor.setText(b)
+                }
+                scheduleViewSync(h, b)
                 syncingMessage = false
             }
         })
@@ -5190,13 +5406,14 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
             override fun afterTextChanged(s: Editable?) {
                 if (syncingMessage) return
                 syncingMessage = true
+                isDirty = true
                 val nextHead = s?.toString().orEmpty()
                 val currentRaw = editor.text.toString()
                 val currentBody = splitMessage(currentRaw).second
                 val sep = if ("\r\n" in nextHead || "\r\n" in currentRaw) "\r\n\r\n" else "\n\n"
                 val combined = nextHead + sep + currentBody
                 if (currentRaw != combined) editor.setText(combined)
-                updateMessageViews(nextHead, currentBody, useLoadedPreview = false)
+                scheduleViewSync(nextHead, currentBody)
                 syncingMessage = false
             }
         })
@@ -5206,13 +5423,14 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
             override fun afterTextChanged(s: Editable?) {
                 if (syncingMessage) return
                 syncingMessage = true
+                isDirty = true
                 val nextBody = s?.toString().orEmpty()
                 val currentRaw = editor.text.toString()
                 val head = splitMessage(currentRaw).first
                 val sep = if ("\r\n" in head) "\r\n\r\n" else "\n\n"
                 val combined = head + sep + nextBody
                 if (currentRaw != combined) editor.setText(combined)
-                updateMessageViews(head, nextBody, useLoadedPreview = false)
+                scheduleViewSync(head, nextBody)
                 syncingMessage = false
             }
         })
@@ -5220,27 +5438,53 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
         card.addView(error, layout(top = 5))
         val edit = liquid.cardTextButton("Edit") {
             isEditing = !isEditing
+            if (isEditing) ensureEditorsPopulated()
             applyTabState()
         }
         if (response) {
             edit.isEnabled = false
-            try { toolWorker.execute {
+            runDecodeAsync({
                 val result = runCatching { HttpMessageEditor.interceptedResponse(raw, exchange.method) }
                 var decodedBitmap: android.graphics.Bitmap? = null
                 var imageMeta: String? = null
-                if (result.isSuccess) {
+                var loadedHead = ""
+                var loadedBody = ""
+                var previewBody = ""
+                var isBin = false
+                var prettyBody: String? = null
+                var formattedPreview: CharSequence? = null
+                var cappedRawPreview = ""
+                result.onSuccess {
+                    val splitPair = splitMessage(it.editorText)
+                    loadedHead = splitPair.first
+                    loadedBody = splitPair.second
+                    previewBody = splitMessage(it.preview).second
+                    cappedRawPreview = capPreview(it.preview)
+                    val type = bodyContentType(loadedHead)
+                    isBin = !it.decoded && (
+                        isBinaryContentType(type) ||
+                            previewBody.startsWith("[Display:") ||
+                            looksBinaryText(loadedBody)
+                        )
+                    if (!isBin) {
+                        val candidatePretty = if (loadedBody.length <= maxPrettyJsonChars) prettyJsonText(loadedBody) else null
+                        if (candidatePretty != null && candidatePretty != loadedBody) prettyBody = candidatePretty
+                        val previewSrc = if (previewBody.length <= maxPrettyJsonChars) prettyJsonText(previewBody) else previewBody
+                        formattedPreview = formatJsonBody(capPreview(previewSrc))
+                    }
                     val splitIdx = raw.indexOf("\r\n\r\n")
                     if (splitIdx >= 0) {
                         val rawHead = raw.substring(0, splitIdx)
-                        val type = bodyContentType(rawHead)
+                        val rawType = bodyContentType(rawHead)
                         val encoded = hasContentEncoding(rawHead)
                         val candidateBytes = if (encoded) {
                             runCatching { RepeaterClient.capture(raw, exchange.method, maxDecodedBytes = RepeaterClient.MAX_RESPONSE).imageBytes() }.getOrNull()
                         } else {
-                            raw.substring(splitIdx + 4).toByteArray(Charsets.ISO_8859_1)
+                            val bodyLen = raw.length - (splitIdx + 4)
+                            if (bodyLen in 1..(4 * 1024 * 1024)) raw.substring(splitIdx + 4).toByteArray(Charsets.ISO_8859_1) else null
                         }
                         if (candidateBytes != null && candidateBytes.isNotEmpty() &&
-                            ((type.startsWith("image/") && type != "image/svg+xml") || responseHasImageMagic(candidateBytes))) {
+                            ((rawType.startsWith("image/") && rawType != "image/svg+xml") || responseHasImageMagic(candidateBytes))) {
                             try {
                                 val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
                                 android.graphics.BitmapFactory.decodeByteArray(candidateBytes, 0, candidateBytes.size, bounds)
@@ -5253,7 +5497,7 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
                                     }
                                     decodedBitmap = android.graphics.BitmapFactory.decodeByteArray(candidateBytes, 0, candidateBytes.size, opts)
                                     if (decodedBitmap != null) {
-                                        val labelType = type.substringAfter('/').ifEmpty { "image" }.uppercase(java.util.Locale.ROOT)
+                                        val labelType = rawType.substringAfter('/').ifEmpty { "image" }.uppercase(java.util.Locale.ROOT)
                                         imageMeta = "$labelType · ${formatBodySize(candidateBytes.size)} · ${bounds.outWidth}×${bounds.outHeight} px"
                                     }
                                 }
@@ -5273,28 +5517,30 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
                     result.onSuccess {
                         syncingMessage = true
                         projection = it
-                        previewText.text = it.preview
+                        cachedHead = loadedHead
+                        cachedBody = loadedBody
+                        if (it.preview.length <= maxPreviewChars) {
+                            previewText.setTextIsSelectable(it.preview.length <= maxSelectableChars)
+                            previewText.text = it.preview
+                        } else {
+                            applyPreviewText(previewText, cappedRawPreview)
+                        }
                         editor.setText(it.editorText)
                         initialEditorText = editor.text.toString()
-                        val (loadedHead, loadedBody) = splitMessage(it.editorText)
-                        val previewBody = splitMessage(it.preview).second
-                        val type = bodyContentType(loadedHead)
                         loadedDecodedPreview = previewBody
+                        loadedFormattedBody = formattedPreview
                         loadedImageMeta = imageMeta
-                        loadedIsBinary = !it.decoded && (
-                            isBinaryContentType(type) ||
-                                previewBody.startsWith("[Display:") ||
-                                looksBinaryText(loadedBody)
-                            )
-                        headersEditor.setText(loadedHead)
+                        loadedIsBinary = isBin
+                        loadedBodyPretty = prettyBody
                         if (loadedIsBinary) {
-                            bodyEditor.setText("")
                             bodyEditor.hint = "Binary payload (image / hex preview shown in Body tab). Use Raw only if editing wire bytes."
                             bodyEditor.keyListener = null
                             bodyEditor.setTextIsSelectable(true)
-                        } else {
-                            val displayBody = prettyJsonText(loadedBody)
-                            bodyEditor.setText(if (loadedBody.isNotEmpty() && displayBody != loadedBody) displayBody else loadedBody)
+                        }
+                        if (isEditing) {
+                            editorsPopulated = true
+                            headersEditor.setText(loadedHead)
+                            bodyEditor.setText(if (loadedIsBinary) "" else (prettyBody ?: loadedBody))
                         }
                         if (decodedBitmap != null) {
                             bodyImage.setImageBitmap(decodedBitmap)
@@ -5322,15 +5568,16 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
                         bodyPreviewText.text = "Response body unavailable. Forward preserves the original response."
                     }
                 }
-            } } catch (_: java.util.concurrent.RejectedExecutionException) {
+            }, {
                 previewText.text = "Response display busy. Forward preserves the original response."
                 bodyBadge.text = "Response body busy"
                 bodyPreviewText.text = "Response body busy. Forward preserves the original response."
-            }
+            })
         }
         val forwardButton = liquid.cardTextButton("Forward", primary = true) {
             try {
-                val edited = editor.text.toString().takeIf { it != initialEditorText }
+                pendingTextSync?.let { main.removeCallbacks(it); pendingTextSync = null }
+                val edited = if (!isDirty) null else editor.text.toString().takeIf { it != initialEditorText }
                 val wire = if (response && edited != null) checkNotNull(projection).forward(edited) else edited
                 if (forward(wire)) render()
                 else {
