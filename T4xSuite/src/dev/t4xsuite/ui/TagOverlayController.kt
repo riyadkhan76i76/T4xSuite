@@ -54,7 +54,9 @@ class TagOverlayController(
         private const val BORDER_RED_BRIGHT = 0xD8F87171.toInt()
         private const val COLOR_GREEN_DOT = 0xFF10B981.toInt()
         private const val TOGGLE_PROBE_JS =
-            "(function(){var c=window.__TT_ANDROID_CTRL__;return (c&&typeof c.toggleHud==='function')?Boolean(c.toggleHud()):false;})();"
+            "(function(){var c=window.__TT_ANDROID_CTRL__;return (c&&typeof c.toggleHud==='function')?c.toggleHud():'missing';})();"
+        private const val HIDE_HUD_JS =
+            "(function(){var c=window.__TT_ANDROID_CTRL__;if(c&&typeof c.hideHud==='function'){return Boolean(c.hideHud());}return false;})();"
     }
 
     private val activityRef = WeakReference(activity)
@@ -77,6 +79,7 @@ class TagOverlayController(
     private var badgeY = prefs.getFloat(KEY_BADGE_Y, -1f)
     private var safeBottom = 0
     private var dotVisible = false
+    private var hudOpenedByUser = false
 
     @Volatile
     private var wrappedScript: String? = null
@@ -260,6 +263,7 @@ class TagOverlayController(
             // Single wrapped buffer only (avoids holding two ~4 MB UTF-16 copies in memory).
             // Fast-skips non-HTTP pages, blank/srcdoc/data/blob frames, and already-booted windows.
             val header = "(function(){try{if(window.__TRIGGERTAP_ACTIVE__||!/^https?:$/i.test(location.protocol))return;" +
+                "window.__TT_START_HIDDEN__=true;" +
                 "if(window.self!==window.top){var _h=String(location.hostname||'').toLowerCase();" +
                 "if(!_h||/(doubleclick|googlesyndication|googletagmanager|google-analytics|facebook\\.net|recaptcha|hcaptcha|cloudflareinsights|hotjar|clarity\\.ms|taboola|outbrain|adservice|sentry\\.io|intercom|crisp\\.chat|tawk\\.to|zendesk|livechat)/i.test(_h))return;}" +
                 "}catch(e){return;}\n"
@@ -330,6 +334,7 @@ class TagOverlayController(
         if (webViewRef?.get() !== view) webViewRef = WeakReference(view)
         val http = isHttpUrl(url)
         updateActiveIndicator(http)
+        hudOpenedByUser = false
         if (!http) {
             lastFallbackUrl = null
             return
@@ -352,7 +357,14 @@ class TagOverlayController(
         if (webViewRef?.get() !== view) webViewRef = WeakReference(view)
         val http = isHttpUrl(url)
         updateActiveIndicator(http)
-        if (!http) return
+        if (!http) {
+            hudOpenedByUser = false
+            return
+        }
+        // When user did not tap the red TT badge, ensure BFCache-restored pages also stay hidden.
+        if (!hudOpenedByUser) {
+            runCatching { view.evaluateJavascript(HIDE_HUD_JS, null) }
+        }
         // When DOCUMENT_START_SCRIPT is active, skip the 2 MB fallback probe entirely to avoid IPC lag.
         if (docStartHandler != null) return
         if (lastFallbackUrl == url || fallbackInjectInFlight) return
@@ -400,12 +412,17 @@ class TagOverlayController(
         }
         wv.evaluateJavascript(TOGGLE_PROBE_JS) { result ->
             if (disposed) return@evaluateJavascript
-            if (result != "true") {
-                if (wrappedScript != null) {
-                    injectNow(wv, showAfter = true)
-                } else {
-                    pendingFallbackInject = true
-                    Toast.makeText(act, "Loading TriggerTap v7.2.3…", Toast.LENGTH_SHORT).show()
+            when (result?.trim('"')) {
+                "shown" -> hudOpenedByUser = true
+                "hidden" -> hudOpenedByUser = false
+                else -> {
+                    if (wrappedScript != null) {
+                        hudOpenedByUser = true
+                        injectNow(wv, showAfter = true)
+                    } else {
+                        pendingFallbackInject = true
+                        Toast.makeText(act, "Loading TriggerTap v7.2.3…", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         }
@@ -415,7 +432,16 @@ class TagOverlayController(
         // TriggerTap v7.2.3 captures traffic directly inside WebView via its own hooks.
     }
 
-    fun handleBack(): Boolean = false
+    fun handleBack(): Boolean {
+        if (!hudOpenedByUser) return false
+        val wv = webViewRef?.get()
+        hudOpenedByUser = false
+        if (wv != null) {
+            runCatching { wv.evaluateJavascript(HIDE_HUD_JS, null) }
+            return true
+        }
+        return false
+    }
 
     @Suppress("UNUSED_PARAMETER")
     fun onDocumentResult(resultCode: Int, data: Intent?) {

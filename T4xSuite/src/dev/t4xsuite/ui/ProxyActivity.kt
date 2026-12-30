@@ -490,8 +490,36 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
         if (route != Route.BROWSER) select(Route.BROWSER)
         else if (browserDataReset != null) return
         else if (browserCookiePending.get() > 0) return
-        else if (web?.canGoBack() == true) web?.goBack()
+        else if (web?.canGoBack() == true) navigateBrowserBack()
         else super.onBackPressed()
+    }
+
+    private fun navigateBrowserBack() {
+        val wv = web ?: run { super.onBackPressed(); return }
+        val history = wv.copyBackForwardList()
+        val currentIdx = history.currentIndex
+        val currentUrl = history.currentItem?.url.orEmpty().substringBefore('#')
+        var targetIdx = currentIdx - 1
+        while (targetIdx >= 0) {
+            val candidateUrl = history.getItemAtIndex(targetIdx)?.url.orEmpty().substringBefore('#')
+            // Skip duplicate same-URL redirect entries so Back never bounces back to the same page.
+            if (candidateUrl == "about:blank") break
+            if (candidateUrl.isNotEmpty() && candidateUrl != currentUrl) break
+            targetIdx--
+        }
+        if (targetIdx < 0) {
+            super.onBackPressed()
+            return
+        }
+        if (history.getItemAtIndex(targetIdx)?.url == "about:blank") {
+            settingBrowserAddress = true
+            address?.setText("")
+            settingBrowserAddress = false
+            browserAddressEdited = false
+            browserLoadedUrl = null
+            updateAddressPresentation()
+        }
+        wv.goBackOrForward(targetIdx - currentIdx)
     }
 
     override fun onDestroy() {
@@ -936,6 +964,14 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
                     } else if (browserWelcomeHistoryPending) {
                         browserWelcomeHistoryPending = false
                         view.clearHistory()
+                    }
+                    if (browserDataReset == null && !browserWelcomeAfterBlank) {
+                        settingBrowserAddress = true
+                        address?.setText("")
+                        settingBrowserAddress = false
+                        browserAddressEdited = false
+                        browserLoadedUrl = null
+                        updateAddressPresentation()
                     }
                 }
                 if (view === webView) tagOverlay?.onPageFinished(view, url)

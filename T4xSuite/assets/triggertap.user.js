@@ -1085,7 +1085,8 @@
   let localApiCount = 0;
   let userTouchedHud = false;
   let userClosed = false;
-  let hudHidden = isIframe;
+  let userAllowedHud = !(WIN.__TT_START_HIDDEN__ || window.__TT_START_HIDDEN__);
+  let hudHidden = isIframe || !userAllowedHud;
   let hudCoordTimer = null;
   let iframeFallbackActive = false;
   let topAcked = false;
@@ -6198,7 +6199,7 @@
   hudContainer.appendChild(crosshair);
   hudContainer.appendChild(crosshair2);
   hudContainer.appendChild(panel);
-  if (hudHidden) {
+  if (hudHidden || !userAllowedHud) {
     crosshair.style.display = 'none';
     crosshair2.style.display = 'none';
     root.style.display = 'none';
@@ -6209,7 +6210,7 @@
       try { hostNode.appendChild(root); } catch {}
     }
   };
-  if (!hudHidden) {
+  if (!hudHidden && userAllowedHud) {
     if (document.body) {
       mountRootEl();
     } else {
@@ -7027,7 +7028,7 @@
     elLogs.style.maxHeight = compactView ? '40vh' : (expandedView ? '74vh' : ((activeTab === 'chain' || activeTab === 'bin' || activeTab === 'superace' || activeTab === 'uarwie') ? '64vh' : (activeTab === 'f7' ? '54vh' : (activeTab === 'tags' ? '50vh' : '34vh'))));
     elFeedWrap.style.order = '-1';
     if (elTopNavWrap) elTopNavWrap.style.display = minimized ? 'none' : 'flex';
-    if (!hudHidden && !userClosed) {
+    if (!hudHidden && userAllowedHud && !userClosed) {
       root.style.display = 'block';
       crosshair.style.display = 'flex';
     }
@@ -8855,6 +8856,12 @@
     if (!minimized && showLogs) renderLogs(true);
   });
   bindTap(elClose, () => {
+    userAllowedHud = false;
+    hudHidden = true;
+    root.style.display = 'none';
+    crosshair.style.display = 'none';
+    if (typeof crosshair2 !== 'undefined' && crosshair2) crosshair2.style.display = 'none';
+    if (typeof WIN.__TT_ON_HUD_CLOSED__ === 'function') { try { WIN.__TT_ON_HUD_CLOSED__(); } catch {} }
     userClosed = true;
     try { (WIN.__TRIGGERTAP_DESTROY__ || window.__TRIGGERTAP_DESTROY__)(); } catch {}
   });
@@ -16971,7 +16978,7 @@
       renderLogs(false);
     }, delayMs);
   }
-  renderLogs(false);
+  setTimeout(() => { if (!userClosed && !hudHidden && userAllowedHud) renderLogs(false); }, 0);
 
   // --- Element & Text Anchor Engine (Resize-Proof) ---
   function getCssPath(el, docObj) {
@@ -28449,7 +28456,7 @@
   }
 
   function setHudHidden(hidden) {
-    if (userClosed) hidden = true;
+    if (userClosed || !userAllowedHud) hidden = true;
     if (!hidden) mountRootEl();
     if (hudHidden === hidden) return;
     hudHidden = hidden;
@@ -35576,48 +35583,49 @@
     window.__TRIGGERTAP_ACTIVE__ = false;
   };
   const androidCtrl = {
+    isOpen: function () {
+      try {
+        return Boolean(userAllowedHud && !hudHidden && typeof root !== 'undefined' && root && root.style.display !== 'none');
+      } catch {
+        return false;
+      }
+    },
     toggleHud: function () {
       try {
-        if (typeof root !== 'undefined' && root && hudHidden) {
-          hudHidden = false;
-          root.style.display = 'block';
+        if (!userAllowedHud || hudHidden || (typeof root !== 'undefined' && root && root.style.display === 'none')) {
+          return androidCtrl.showHud() ? 'shown' : false;
         }
-        if (typeof elBody !== 'undefined' && elBody) {
-          minimized = !minimized;
-          markUserTouched();
-          elBody.style.display = minimized ? 'none' : 'flex';
-          if (typeof elTopNavWrap !== 'undefined' && elTopNavWrap) elTopNavWrap.style.display = minimized ? 'none' : 'flex';
-          if (typeof elMin !== 'undefined' && elMin) elMin.textContent = minimized ? '+' : '—';
-          if (typeof syncUI === 'function') syncUI();
-          if (!minimized && showLogs && typeof renderLogs === 'function') renderLogs(true);
-        }
-        return true;
+        return androidCtrl.hideHud() ? 'hidden' : false;
       } catch {
         return false;
       }
     },
     showHud: function () {
       try {
-        if (typeof root !== 'undefined' && root) { hudHidden = false; root.style.display = 'block'; }
-        if (typeof elBody !== 'undefined' && elBody) {
-          minimized = false;
-          elBody.style.display = 'flex';
-          if (typeof elTopNavWrap !== 'undefined' && elTopNavWrap) elTopNavWrap.style.display = 'flex';
-          if (typeof elMin !== 'undefined' && elMin) elMin.textContent = '—';
-          if (typeof syncUI === 'function') syncUI();
-          if (showLogs && typeof renderLogs === 'function') renderLogs(true);
-        }
+        userClosed = false;
+        userAllowedHud = true;
+        hudHidden = false;
+        minimized = false;
+        if (typeof mountRootEl === 'function') mountRootEl();
+        if (typeof root !== 'undefined' && root) root.style.display = 'block';
+        if (typeof crosshair !== 'undefined' && crosshair) crosshair.style.display = 'flex';
+        if (typeof crosshair2 !== 'undefined' && crosshair2) crosshair2.style.display = 'flex';
+        if (typeof elBody !== 'undefined' && elBody) elBody.style.display = 'flex';
+        if (typeof elTopNavWrap !== 'undefined' && elTopNavWrap) elTopNavWrap.style.display = 'flex';
+        if (typeof elMin !== 'undefined' && elMin) elMin.textContent = '—';
+        if (typeof syncPositionFromAnchor === 'function') syncPositionFromAnchor();
+        if (typeof syncUI === 'function') syncUI();
+        if (showLogs && typeof renderLogs === 'function') renderLogs(true);
         return true;
       } catch { return false; }
     },
     hideHud: function () {
       try {
-        if (typeof elBody !== 'undefined' && elBody) {
-          minimized = true;
-          elBody.style.display = 'none';
-          if (typeof elTopNavWrap !== 'undefined' && elTopNavWrap) elTopNavWrap.style.display = 'none';
-          if (typeof elMin !== 'undefined' && elMin) elMin.textContent = '+';
-        }
+        userAllowedHud = false;
+        hudHidden = true;
+        if (typeof crosshair !== 'undefined' && crosshair) crosshair.style.display = 'none';
+        if (typeof crosshair2 !== 'undefined' && crosshair2) crosshair2.style.display = 'none';
+        if (typeof root !== 'undefined' && root) root.style.display = 'none';
         return true;
       } catch { return false; }
     },
