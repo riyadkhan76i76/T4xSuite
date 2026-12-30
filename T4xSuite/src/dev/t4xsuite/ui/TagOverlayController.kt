@@ -80,6 +80,7 @@ class TagOverlayController(
     private var safeBottom = 0
     private var dotVisible = false
     private var hudOpenedByUser = false
+    private var scriptActivated = false
 
     @Volatile
     private var wrappedScript: String? = null
@@ -278,10 +279,11 @@ class TagOverlayController(
                     return@post
                 }
                 val wv = webViewRef?.get() ?: return@post
+                if (!scriptActivated) return@post
                 val installed = installDocumentStartIfSupported(wv)
-                if (pendingFallbackInject && isHttpUrl(wv.url) && !installed) {
+                if (pendingFallbackInject && isHttpUrl(wv.url)) {
                     pendingFallbackInject = false
-                    injectNow(wv, showAfter = false)
+                    if (!installed) injectNow(wv, showAfter = hudOpenedByUser)
                 }
             }
         }
@@ -316,9 +318,11 @@ class TagOverlayController(
         webViewRef = WeakReference(webView)
         mainHandler.post {
             if (disposed) return@post
-            val installed = installDocumentStartIfSupported(webView)
             val http = isHttpUrl(webView.url)
             updateActiveIndicator(http)
+            // Stay 100% zero-overhead until the user explicitly taps the red TT badge.
+            if (!scriptActivated) return@post
+            val installed = installDocumentStartIfSupported(webView)
             if (http && !installed) {
                 if (wrappedScript != null) {
                     injectNow(webView, showAfter = false)
@@ -339,6 +343,7 @@ class TagOverlayController(
             lastFallbackUrl = null
             return
         }
+        if (!scriptActivated) return
         val installed = installDocumentStartIfSupported(view)
         if (!installed) {
             if (wrappedScript != null) {
@@ -361,6 +366,8 @@ class TagOverlayController(
             hudOpenedByUser = false
             return
         }
+        // When user has not activated TriggerTap, run ZERO JS/IPC on the page.
+        if (!scriptActivated) return
         // When user did not tap the red TT badge, ensure BFCache-restored pages also stay hidden.
         if (!hudOpenedByUser) {
             runCatching { view.evaluateJavascript(HIDE_HUD_JS, null) }
@@ -410,6 +417,18 @@ class TagOverlayController(
             Toast.makeText(act, "Open a website in Browser tab first to launch TriggerTap v7.2.3", Toast.LENGTH_SHORT).show()
             return
         }
+        if (!scriptActivated) {
+            scriptActivated = true
+            hudOpenedByUser = true
+            if (wrappedScript != null) {
+                installDocumentStartIfSupported(wv)
+                injectNow(wv, showAfter = true)
+            } else {
+                pendingFallbackInject = true
+                Toast.makeText(act, "Loading TriggerTap v7.2.3…", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
         wv.evaluateJavascript(TOGGLE_PROBE_JS) { result ->
             if (disposed) return@evaluateJavascript
             when (result?.trim('"')) {
@@ -418,6 +437,7 @@ class TagOverlayController(
                 else -> {
                     if (wrappedScript != null) {
                         hudOpenedByUser = true
+                        installDocumentStartIfSupported(wv)
                         injectNow(wv, showAfter = true)
                     } else {
                         pendingFallbackInject = true

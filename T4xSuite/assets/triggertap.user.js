@@ -6644,8 +6644,8 @@
         crashAlertBannerTimer = null;
         if (elCrashBanner) elCrashBanner.style.display = 'none';
         if (panel) {
-          panel.style.borderColor = 'rgba(239,68,68,0.22)';
-          panel.style.boxShadow = 'inset 0 1px 0 rgba(255,255,255,0.12), inset 0 -1px 0 rgba(0,0,0,0.45), 0 22px 46px -14px rgba(0,0,0,0.85), 0 4px 0 rgba(9,2,4,0.72)';
+          panel.style.borderColor = 'rgba(239,68,68,0.53)';
+          panel.style.boxShadow = '0 12px 28px -8px rgba(0,0,0,0.86)';
         }
       }, 2500);
       playCrashBuzzerTone();
@@ -16958,6 +16958,13 @@
       elLogs.appendChild(row);
     });
   }
+  let lastOverlayScrollAt = 0;
+  try {
+    if (typeof elBody !== 'undefined' && elBody) {
+      elBody.addEventListener('scroll', () => { lastOverlayScrollAt = Date.now(); }, { passive: true });
+      elBody.addEventListener('touchmove', () => { lastOverlayScrollAt = Date.now(); }, { passive: true });
+    }
+  } catch {}
   let lastHiddenBadgeUpdAt = 0;
   function scheduleRenderLogs() {
     if (renderLogsTimer) return;
@@ -16973,6 +16980,10 @@
         elTabApi.textContent = T.tabApi + ' (' + totalApiCount + ')';
         const hasRedReady = preCrashTags.some((p) => (p && p.roundsCount >= 2));
         if (elTabTags) elTabTags.textContent = (hasRedReady ? '🔴 ' : '') + T.tabTags + ' (' + getCleanLiveTagCount() + (tagRoundCount > 0 ? ('·' + tagRoundCount + 'R') : '') + ')';
+        return;
+      }
+      if ((Date.now() - lastOverlayScrollAt) < 350) {
+        scheduleRenderLogs();
         return;
       }
       renderLogs(false);
@@ -26970,27 +26981,28 @@
   });
 
   let shiftRafId = 0;
-  const onViewportShift = () => {
-    syncPositionFromAnchor();
-    syncPosition2FromAnchor();
+  const onViewportShift = (ev) => {
+    if (hudHidden || userClosed || !userAllowedHud) return;
+    if (ev && ev.target && isOwnHudNode(ev.target)) return;
     if (!shiftRafId && typeof requestAnimationFrame === 'function') {
       shiftRafId = requestAnimationFrame(() => {
         shiftRafId = 0;
+        if (hudHidden || userClosed || !userAllowedHud) return;
         syncPositionFromAnchor();
         syncPosition2FromAnchor();
+        try {
+          if (panel && panel.style.left) {
+            const rect = panel.getBoundingClientRect();
+            const pVw = window.innerWidth || 360;
+            const pVh = window.innerHeight || 640;
+            if (pVw >= 160 && pVh >= 160 && rect.width > 0) {
+              panel.style.left = Math.max(4, Math.min(pVw - Math.min(rect.width, pVw - 8) - 4, rect.left)) + 'px';
+              panel.style.top = Math.max(4, Math.min(pVh - 44, rect.top)) + 'px';
+            }
+          }
+        } catch {}
       });
     }
-    try {
-      if (panel && panel.style.left) {
-        const rect = panel.getBoundingClientRect();
-        const pVw = window.innerWidth || 360;
-        const pVh = window.innerHeight || 640;
-        if (pVw >= 160 && pVh >= 160 && rect.width > 0) {
-          panel.style.left = Math.max(4, Math.min(pVw - Math.min(rect.width, pVw - 8) - 4, rect.left)) + 'px';
-          panel.style.top = Math.max(4, Math.min(pVh - 44, rect.top)) + 'px';
-        }
-      }
-    } catch {}
   };
   window.addEventListener('resize', onViewportShift, { passive: true });
   window.addEventListener('scroll', onViewportShift, { capture: true, passive: true });

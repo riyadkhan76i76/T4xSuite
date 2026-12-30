@@ -4861,7 +4861,7 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
             return out.toString()
         }
         fun decodeFormBody(body: String): String {
-            return body.split('&').filter { it.isNotEmpty() }.joinToString("\n") { pair ->
+            return body.split(Regex("[&\r\n]+")).filter { it.isNotEmpty() }.joinToString("\n") { pair ->
                 val eq = pair.indexOf('=')
                 val k = if (eq >= 0) pair.substring(0, eq) else pair
                 val v = if (eq >= 0) pair.substring(eq + 1) else ""
@@ -4869,6 +4869,19 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
                 val dv = runCatching { java.net.URLDecoder.decode(v, "UTF-8") }.getOrDefault(v)
                 "$dk = $dv"
             }
+        }
+        fun extractRequestQuery(headText: String): String {
+            val fromTarget = exchange.target.substringAfter('?', "").substringBefore('#')
+            if (fromTarget.isNotEmpty()) return fromTarget
+            val firstLine = headText.lineSequence().firstOrNull().orEmpty()
+            val reqTarget = firstLine.split(' ').getOrNull(1).orEmpty()
+            return reqTarget.substringAfter('?', "").substringBefore('#')
+        }
+        fun looksLikeFormPayload(text: String): Boolean {
+            if (text.length < 3 || text.length > 262_144) return false
+            val trimmed = text.trim()
+            if (trimmed.startsWith("{") || trimmed.startsWith("[") || trimmed.startsWith("<")) return false
+            return trimmed.contains('=') && (trimmed.contains('&') || Regex("^[a-zA-Z0-9_.%+-]+=").containsMatchIn(trimmed))
         }
         fun formatHeadersPreview(head: String): CharSequence {
             val lines = head.split(Regex("\r?\n"))
@@ -5018,6 +5031,18 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
             bodyDecodeNote.visibility = View.GONE
             if (bytes <= 0) {
                 bodyImage.visibility = View.GONE
+                val query = if (!response) extractRequestQuery(headText) else ""
+                if (!response && query.isNotEmpty()) {
+                    val paramCount = query.split('&').count { it.isNotEmpty() }
+                    tabBody.text = "Query ($paramCount)"
+                    bodyDecodeNote.text = "0 B HTTP body · ${exchange.method} sent payload in URL query string ($paramCount params)"
+                    bodyDecodeNote.visibility = View.VISIBLE
+                    bodyPreviewText.text = decodeFormBody(query)
+                    bodyPreviewText.setTextColor(colors().foreground)
+                    bodyBadge.text = "Query payload · $paramCount params (0 B body)"
+                    bodyBadge.setTextColor(colors().gold)
+                    return
+                }
                 bodyPreviewText.text = if (response) "Empty response body (0 B)."
                 else "No request body (${exchange.method} request).\n\nThe server's JSON/HTML body arrives in ↓ Response · Pending cards after forwarding this request."
                 bodyPreviewText.setTextColor(colors().secondary)
@@ -5059,8 +5084,8 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
                 return
             }
             bodyImage.visibility = View.GONE
-            if (!response && type == "application/x-www-form-urlencoded" && !looksBinaryText(bodyText)) {
-                bodyDecodeNote.text = "Decoded form parameters · $sizeLabel (Edit shows raw form string)"
+            if (!response && (type == "application/x-www-form-urlencoded" || (type.startsWith("text/plain") && looksLikeFormPayload(bodyText))) && !looksBinaryText(bodyText)) {
+                bodyDecodeNote.text = "Decoded form parameters · $sizeLabel (Edit shows raw payload)"
                 bodyDecodeNote.visibility = View.VISIBLE
                 bodyPreviewText.text = decodeFormBody(bodyText)
                 bodyPreviewText.setTextColor(colors().foreground)
