@@ -110,6 +110,7 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
     private var contentFrame: FrameLayout? = null
     private var root: LinearLayout? = null
     private var updateAboutRouteWidth: (() -> Unit)? = null
+    private var refreshBrowserAddressUi: (() -> Unit)? = null
     private var aiSessionState = AiSessionState()
     private var aiBridge = AiActivityBridge()
     private var aiController: AiWindowController? = null
@@ -494,6 +495,7 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
         else super.onBackPressed()
     }
 
+    @Suppress("DEPRECATION")
     private fun navigateBrowserBack() {
         val wv = web ?: run { super.onBackPressed(); return }
         val history = wv.copyBackForwardList()
@@ -517,7 +519,7 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
             settingBrowserAddress = false
             browserAddressEdited = false
             browserLoadedUrl = null
-            updateAddressPresentation()
+            refreshBrowserAddressUi?.invoke()
         }
         wv.goBackOrForward(targetIdx - currentIdx)
     }
@@ -696,6 +698,7 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
             addressRow.setVisualState(addressInput.hasFocus() || browserAddressEdited,
                 browserLoadedUrl != null, secure, addressIcon, addressInput, go)
         }
+        refreshBrowserAddressUi = { updateAddressPresentation() }
         addressInput.setOnFocusChangeListener { _, _ -> updateAddressPresentation() }
         addressInput.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
