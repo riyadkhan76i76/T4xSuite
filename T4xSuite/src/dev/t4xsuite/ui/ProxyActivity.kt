@@ -803,7 +803,10 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
             alpha = 0f
         }
         addressRow.addView(browserProgress, FrameLayout.LayoutParams(MATCH, dp(2), Gravity.BOTTOM))
-        val webView = WebView(this)
+        val webView = WebView(this).apply {
+            overScrollMode = View.OVER_SCROLL_NEVER
+            setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+        }
         web = webView
         updateBrowserPageActions()
         // Only the local welcome is transparent; external loads get the stable dark backing before load.
@@ -840,6 +843,7 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
             setSupportMultipleWindows(false)
             javaScriptCanOpenWindowsAutomatically = false
             mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            offscreenPreRaster = true
             userAgentString = "$userAgentString T4X-SUITE/1.6"
         }
         runCatching {
@@ -917,6 +921,7 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
                     browserAddressEdited = false
                 }
                 updateAddressPresentation()
+                if (view === webView) tagOverlay?.onPageStarted(view, url)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
@@ -933,6 +938,7 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
                         view.clearHistory()
                     }
                 }
+                if (view === webView) tagOverlay?.onPageFinished(view, url)
             }
 
             override fun onReceivedError(view: WebView?, request: WebResourceRequest, error: WebResourceError) {
@@ -1152,7 +1158,9 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
         page.requestApplyInsets()
         select(Route.BROWSER)
         aiController = AiWindowController(this, wallpaperHost, aiBridge, aiSessionState)
-        tagOverlay = TagOverlayController(this, wallpaperHost, ::aiHistoryRows, ::aiHistoryRead, ::openRepeaterDraft)
+        tagOverlay = TagOverlayController(this, wallpaperHost, ::aiHistoryRows, ::aiHistoryRead, ::openRepeaterDraft).also { controller ->
+            web?.let { controller.attachWebView(it) }
+        }
     }
 
     private fun setBrowserBackground(view: WebView?, url: String?) {
