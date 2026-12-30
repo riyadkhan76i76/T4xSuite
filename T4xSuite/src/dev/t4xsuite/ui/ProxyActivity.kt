@@ -4750,6 +4750,79 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
             }
             return out
         }
+        fun formatBodySize(bytes: Int): String = when {
+            bytes >= 1024 * 1024 -> String.format(java.util.Locale.ROOT, "%.1f MB", bytes / (1024.0 * 1024.0))
+            bytes >= 1024 -> String.format(java.util.Locale.ROOT, "%.1f KB", bytes / 1024.0)
+            else -> "$bytes B"
+        }
+        fun bodyContentType(head: String): String = head.split(Regex("\r?\n")).drop(1)
+            .firstOrNull { it.substringBefore(':').equals("Content-Type", true) }
+            ?.substringAfter(':', "")?.substringBefore(';')?.trim()?.lowercase(java.util.Locale.ROOT).orEmpty()
+        fun hasContentEncoding(head: String): Boolean = head.split(Regex("\r?\n")).drop(1)
+            .any { it.substringBefore(':').equals("Content-Encoding", true) && it.substringAfter(':', "").trim().lowercase(java.util.Locale.ROOT) !in setOf("", "identity") }
+        fun isBinaryContentType(type: String): Boolean =
+            (type.startsWith("image/") && type != "image/svg+xml") || type.startsWith("audio/") || type.startsWith("video/") ||
+                type.startsWith("font/") || type in setOf("application/octet-stream", "application/pdf", "application/zip", "application/gzip", "application/wasm", "application/x-protobuf", "application/protobuf")
+        fun looksBinaryText(value: String): Boolean {
+            if (value.isEmpty()) return false
+            val sample = value.length.coerceAtMost(4096)
+            var highControl = false
+            for (i in 0 until sample) {
+                val c = value[i].code
+                if (c == 0 || (c < 32 && c != 9 && c != 10 && c != 13)) return true
+                if (c in 127..159) highControl = true
+            }
+            if (!highControl) return false
+            val full = if (value.length <= 65_536) value else value.take(4096)
+            var bytes = full.toByteArray(Charsets.ISO_8859_1)
+            if (full.length < value.length) {
+                var end = bytes.size
+                while (end > 0 && end > bytes.size - 4 && (bytes[end - 1].toInt() and 0xC0) == 0x80) end--
+                if (end > 0 && (bytes[end - 1].toInt() and 0xC0) == 0xC0) end--
+                bytes = bytes.copyOf(end)
+            }
+            return runCatching {
+                Charsets.UTF_8.newDecoder()
+                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                    .decode(java.nio.ByteBuffer.wrap(bytes))
+                false
+            }.getOrDefault(true)
+        }
+        fun hexPreview(bytes: ByteArray): String {
+            val alphabet = "0123456789ABCDEF"
+            val limit = minOf(bytes.size, 8 * 1024)
+            val out = StringBuilder()
+            for (offset in 0 until limit step 16) {
+                out.append(offset.toString(16).padStart(8, '0')).append("  ")
+                for (i in 0..15) {
+                    if (offset + i < limit) {
+                        val n = bytes[offset + i].toInt() and 255
+                        out.append(alphabet[n ushr 4]).append(alphabet[n and 15]).append(' ')
+                    } else out.append("   ")
+                }
+                out.append(' ')
+                for (i in 0..15) {
+                    if (offset + i < limit) {
+                        val n = bytes[offset + i].toInt() and 255
+                        out.append(if (n in 32..126) n.toChar() else '.')
+                    }
+                }
+                if (offset + 16 < limit) out.append('\n')
+            }
+            if (bytes.size > limit) out.append("\n… (${formatBodySize(bytes.size)} total, showing first ${formatBodySize(limit)})")
+            return out.toString()
+        }
+        fun decodeFormBody(body: String): String {
+            return body.split('&').filter { it.isNotEmpty() }.joinToString("\n") { pair ->
+                val eq = pair.indexOf('=')
+                val k = if (eq >= 0) pair.substring(0, eq) else pair
+                val v = if (eq >= 0) pair.substring(eq + 1) else ""
+                val dk = runCatching { java.net.URLDecoder.decode(k, "UTF-8") }.getOrDefault(k)
+                val dv = runCatching { java.net.URLDecoder.decode(v, "UTF-8") }.getOrDefault(v)
+                "$dk = $dv"
+            }
+        }
         fun formatHeadersPreview(head: String): CharSequence {
             val lines = head.split(Regex("\r?\n"))
             val out = SpannableStringBuilder()
@@ -4807,18 +4880,34 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
             addView(headersPreviewText, ViewGroup.LayoutParams(MATCH, CONTENT))
             visibility = View.GONE
         }
+        val bodyDecodeNote = text("", 11, colors().gold).apply {
+            setPadding(0, 0, 0, dp(6))
+            visibility = View.GONE
+        }
+        val bodyImage = ImageView(this).apply {
+            adjustViewBounds = true
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            maxHeight = dp(180)
+            visibility = View.GONE
+        }
         val bodyPreviewText = text("", 12, colors().foreground).apply {
             typeface = Typeface.MONOSPACE
             setTextIsSelectable(true)
         }
+        val bodyPreviewContent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(bodyDecodeNote, layout())
+            addView(bodyImage, LinearLayout.LayoutParams(MATCH, CONTENT).apply { bottomMargin = dp(8) })
+            addView(bodyPreviewText, ViewGroup.LayoutParams(MATCH, CONTENT))
+        }
         val bodyPreview = ScrollView(this).apply {
             isFillViewport = false
-            addView(bodyPreviewText, ViewGroup.LayoutParams(MATCH, CONTENT))
+            addView(bodyPreviewContent, ViewGroup.LayoutParams(MATCH, CONTENT))
             visibility = View.GONE
         }
         card.addView(preview, LinearLayout.LayoutParams(MATCH, dp(160)).apply { topMargin = dp(8) })
         card.addView(headersPreview, LinearLayout.LayoutParams(MATCH, dp(180)).apply { topMargin = dp(8) })
-        card.addView(bodyPreview, LinearLayout.LayoutParams(MATCH, dp(200)).apply { topMargin = dp(8) })
+        card.addView(bodyPreview, LinearLayout.LayoutParams(MATCH, dp(220)).apply { topMargin = dp(8) })
 
         val editor = EditText(this).apply {
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
@@ -4831,6 +4920,9 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
         }
         var initialEditorText = editor.text.toString()
         var projection: HttpMessageEditor.ResponseProjection? = null
+        var loadedDecodedPreview: String? = null
+        var loadedIsBinary = false
+        var loadedImageMeta: String? = null
         val (initialHead, initialBody) = if (response) ("" to "") else splitMessage(raw)
         val headersEditor = EditText(this).apply {
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
@@ -4868,25 +4960,115 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
             bodyEditor.visibility = if (isEditing && activeView == 2) View.VISIBLE else View.GONE
         }
 
-        fun updateMessageViews(headText: String, bodyText: String) {
+        fun updateMessageViews(headText: String, bodyText: String, useLoadedPreview: Boolean = false) {
             val charset = if (response && projection?.decoded == true) Charsets.UTF_8 else Charsets.ISO_8859_1
             val bytes = bodyText.toByteArray(charset).size
+            val sizeLabel = formatBodySize(bytes)
             val hdrCount = countHeaders(headText)
             tabHeaders.text = if (hdrCount > 0) "Headers ($hdrCount)" else "Headers"
-            tabBody.text = if (bytes > 0) "Body ($bytes B)" else "Body"
+            tabBody.text = if (bytes > 0) "Body ($sizeLabel)" else "Body"
             headersPreviewText.text = formatHeadersPreview(headText)
-            if (bytes > 0) {
-                val pretty = prettyJsonText(bodyText)
-                bodyPreviewText.text = formatJsonBody(pretty)
-                bodyPreviewText.setTextColor(colors().foreground)
-                bodyBadge.text = if (response) "Response body · $bytes B" else "Request body · $bytes B"
-                bodyBadge.setTextColor(colors().gold)
-            } else {
+            bodyDecodeNote.visibility = View.GONE
+            if (bytes <= 0) {
+                bodyImage.visibility = View.GONE
                 bodyPreviewText.text = if (response) "Empty response body (0 B)."
                 else "No request body (${exchange.method} request).\n\nThe server's JSON/HTML body arrives in ↓ Response · Pending cards after forwarding this request."
                 bodyPreviewText.setTextColor(colors().secondary)
                 bodyBadge.text = if (response) "Empty response body · 0 B" else "Headers only · 0 B body (see ↓ Response for server body)"
                 bodyBadge.setTextColor(colors().secondary)
+                return
+            }
+            val type = bodyContentType(headText)
+            if (useLoadedPreview && response) {
+                val previewBody = loadedDecodedPreview.orEmpty()
+                if (previewBody.startsWith("[Display:")) {
+                    val nl = previewBody.indexOf('\n')
+                    val noteLine = if (nl >= 0) previewBody.substring(0, nl) else previewBody
+                    val rest = if (nl >= 0) previewBody.substring(nl + 1) else ""
+                    bodyDecodeNote.text = listOfNotNull(loadedImageMeta, noteLine).joinToString("\n")
+                    bodyDecodeNote.visibility = View.VISIBLE
+                    bodyPreviewText.text = rest
+                    bodyPreviewText.setTextColor(colors().foreground)
+                    bodyBadge.text = loadedImageMeta ?: "Decoded binary/hex · $sizeLabel"
+                    bodyBadge.setTextColor(colors().gold)
+                    return
+                }
+                if (loadedIsBinary || isBinaryContentType(type) || looksBinaryText(previewBody)) {
+                    val rawBytes = bodyText.toByteArray(Charsets.ISO_8859_1)
+                    bodyDecodeNote.text = listOfNotNull(loadedImageMeta, "Binary content · hex view ($sizeLabel)").joinToString("\n")
+                    bodyDecodeNote.visibility = View.VISIBLE
+                    bodyPreviewText.text = hexPreview(rawBytes)
+                    bodyPreviewText.setTextColor(colors().foreground)
+                    bodyBadge.text = loadedImageMeta ?: "Binary response · $sizeLabel (hex)"
+                    bodyBadge.setTextColor(colors().gold)
+                    return
+                }
+                val pretty = prettyJsonText(previewBody)
+                bodyPreviewText.text = formatJsonBody(pretty)
+                bodyPreviewText.setTextColor(colors().foreground)
+                val encTag = if (projection?.decoded == true) " · decoded" else ""
+                bodyBadge.text = "Response body · $sizeLabel$encTag"
+                bodyBadge.setTextColor(colors().gold)
+                return
+            }
+            bodyImage.visibility = View.GONE
+            if (!response && type == "application/x-www-form-urlencoded" && !looksBinaryText(bodyText)) {
+                bodyDecodeNote.text = "Decoded form parameters · $sizeLabel (Edit shows raw form string)"
+                bodyDecodeNote.visibility = View.VISIBLE
+                bodyPreviewText.text = decodeFormBody(bodyText)
+                bodyPreviewText.setTextColor(colors().foreground)
+                bodyBadge.text = "Request body · $sizeLabel (form)"
+                bodyBadge.setTextColor(colors().gold)
+            } else if (!response && hasContentEncoding(headText)) {
+                val rawBytes = bodyText.toByteArray(Charsets.ISO_8859_1)
+                val inflated = runCatching {
+                    java.util.zip.GZIPInputStream(rawBytes.inputStream()).use { input ->
+                        val out = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(4096)
+                        while (out.size() < 262_144) {
+                            val n = input.read(buf, 0, minOf(buf.size, 262_144 - out.size()))
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                        }
+                        out.toByteArray().toString(Charsets.UTF_8)
+                    }
+                }.getOrNull()
+                if (inflated != null && !looksBinaryText(inflated)) {
+                    bodyDecodeNote.text = "Decoded compressed request body · $sizeLabel"
+                    bodyDecodeNote.visibility = View.VISIBLE
+                    bodyPreviewText.text = formatJsonBody(prettyJsonText(inflated))
+                    bodyBadge.text = "Request body · $sizeLabel (decoded)"
+                } else {
+                    bodyDecodeNote.text = "Encoded / binary request body · hex view ($sizeLabel)"
+                    bodyDecodeNote.visibility = View.VISIBLE
+                    bodyPreviewText.text = hexPreview(rawBytes)
+                    bodyBadge.text = "Request body · $sizeLabel (hex)"
+                }
+                bodyPreviewText.setTextColor(colors().foreground)
+                bodyBadge.setTextColor(colors().gold)
+            } else if (isBinaryContentType(type) || looksBinaryText(bodyText)) {
+                val rawBytes = bodyText.toByteArray(charset)
+                bodyDecodeNote.text = "Binary content · hex view ($sizeLabel)"
+                bodyDecodeNote.visibility = View.VISIBLE
+                bodyPreviewText.text = hexPreview(rawBytes)
+                bodyPreviewText.setTextColor(colors().foreground)
+                bodyBadge.text = (if (response) "Response" else "Request") + " body · $sizeLabel (hex)"
+                bodyBadge.setTextColor(colors().gold)
+            } else {
+                val decodedText = if (!response && bodyText.any { it.code in 128..255 }) {
+                    runCatching {
+                        val b = bodyText.toByteArray(Charsets.ISO_8859_1)
+                        Charsets.UTF_8.newDecoder()
+                            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                            .decode(java.nio.ByteBuffer.wrap(b)).toString()
+                    }.getOrDefault(bodyText)
+                } else bodyText
+                val pretty = prettyJsonText(decodedText)
+                bodyPreviewText.text = formatJsonBody(pretty)
+                bodyPreviewText.setTextColor(colors().foreground)
+                bodyBadge.text = (if (response) "Response" else "Request") + " body · $sizeLabel"
+                bodyBadge.setTextColor(colors().gold)
             }
         }
 
@@ -4911,8 +5093,8 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
                 syncingMessage = true
                 val (h, b) = splitMessage(s?.toString().orEmpty())
                 if (headersEditor.text.toString() != h) headersEditor.setText(h)
-                if (bodyEditor.text.toString() != b) bodyEditor.setText(b)
-                updateMessageViews(h, b)
+                if (!loadedIsBinary && bodyEditor.text.toString() != b) bodyEditor.setText(b)
+                updateMessageViews(h, b, useLoadedPreview = false)
                 syncingMessage = false
             }
         })
@@ -4928,7 +5110,7 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
                 val sep = if ("\r\n" in nextHead || "\r\n" in currentRaw) "\r\n\r\n" else "\n\n"
                 val combined = nextHead + sep + currentBody
                 if (currentRaw != combined) editor.setText(combined)
-                updateMessageViews(nextHead, currentBody)
+                updateMessageViews(nextHead, currentBody, useLoadedPreview = false)
                 syncingMessage = false
             }
         })
@@ -4944,7 +5126,7 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
                 val sep = if ("\r\n" in head) "\r\n\r\n" else "\n\n"
                 val combined = head + sep + nextBody
                 if (currentRaw != combined) editor.setText(combined)
-                updateMessageViews(head, nextBody)
+                updateMessageViews(head, nextBody, useLoadedPreview = false)
                 syncingMessage = false
             }
         })
@@ -4958,8 +5140,50 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
             edit.isEnabled = false
             try { toolWorker.execute {
                 val result = runCatching { HttpMessageEditor.interceptedResponse(raw, exchange.method) }
+                var decodedBitmap: android.graphics.Bitmap? = null
+                var imageMeta: String? = null
+                if (result.isSuccess) {
+                    val splitIdx = raw.indexOf("\r\n\r\n")
+                    if (splitIdx >= 0) {
+                        val rawHead = raw.substring(0, splitIdx)
+                        val type = bodyContentType(rawHead)
+                        val encoded = hasContentEncoding(rawHead)
+                        val candidateBytes = if (encoded) {
+                            runCatching { RepeaterClient.capture(raw, exchange.method, maxDecodedBytes = RepeaterClient.MAX_RESPONSE).imageBytes() }.getOrNull()
+                        } else {
+                            raw.substring(splitIdx + 4).toByteArray(Charsets.ISO_8859_1)
+                        }
+                        if (candidateBytes != null && candidateBytes.isNotEmpty() &&
+                            ((type.startsWith("image/") && type != "image/svg+xml") || responseHasImageMagic(candidateBytes))) {
+                            try {
+                                val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                android.graphics.BitmapFactory.decodeByteArray(candidateBytes, 0, candidateBytes.size, bounds)
+                                val sample = responseImageSampleSize(bounds.outWidth, bounds.outHeight)
+                                if (sample != null) {
+                                    val opts = android.graphics.BitmapFactory.Options().apply {
+                                        inSampleSize = sample
+                                        inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+                                        inScaled = false
+                                    }
+                                    decodedBitmap = android.graphics.BitmapFactory.decodeByteArray(candidateBytes, 0, candidateBytes.size, opts)
+                                    if (decodedBitmap != null) {
+                                        val labelType = type.substringAfter('/').ifEmpty { "image" }.uppercase(java.util.Locale.ROOT)
+                                        imageMeta = "$labelType · ${formatBodySize(candidateBytes.size)} · ${bounds.outWidth}×${bounds.outHeight} px"
+                                    }
+                                }
+                            } catch (_: OutOfMemoryError) {
+                                decodedBitmap = null
+                            } catch (_: RuntimeException) {
+                                decodedBitmap = null
+                            }
+                        }
+                    }
+                }
                 main.post {
-                    if (!sessionAlive.get() || pauseCards["response:${exchange.id}"] !== card) return@post
+                    if (!sessionAlive.get() || pauseCards["response:${exchange.id}"] !== card) {
+                        decodedBitmap?.recycle()
+                        return@post
+                    }
                     result.onSuccess {
                         syncingMessage = true
                         projection = it
@@ -4967,10 +5191,33 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
                         editor.setText(it.editorText)
                         initialEditorText = editor.text.toString()
                         val (loadedHead, loadedBody) = splitMessage(it.editorText)
+                        val previewBody = splitMessage(it.preview).second
+                        val type = bodyContentType(loadedHead)
+                        loadedDecodedPreview = previewBody
+                        loadedImageMeta = imageMeta
+                        loadedIsBinary = !it.decoded && (
+                            isBinaryContentType(type) ||
+                                previewBody.startsWith("[Display:") ||
+                                looksBinaryText(loadedBody)
+                            )
                         headersEditor.setText(loadedHead)
-                        val displayBody = prettyJsonText(loadedBody)
-                        bodyEditor.setText(if (loadedBody.isNotEmpty() && displayBody != loadedBody) displayBody else loadedBody)
-                        updateMessageViews(loadedHead, loadedBody)
+                        if (loadedIsBinary) {
+                            bodyEditor.setText("")
+                            bodyEditor.hint = "Binary payload (image / hex preview shown in Body tab). Use Raw only if editing wire bytes."
+                            bodyEditor.keyListener = null
+                            bodyEditor.setTextIsSelectable(true)
+                        } else {
+                            val displayBody = prettyJsonText(loadedBody)
+                            bodyEditor.setText(if (loadedBody.isNotEmpty() && displayBody != loadedBody) displayBody else loadedBody)
+                        }
+                        if (decodedBitmap != null) {
+                            bodyImage.setImageBitmap(decodedBitmap)
+                            bodyImage.contentDescription = imageMeta ?: "Decoded response image"
+                            bodyImage.visibility = View.VISIBLE
+                        } else {
+                            bodyImage.visibility = View.GONE
+                        }
+                        updateMessageViews(loadedHead, loadedBody, useLoadedPreview = true)
                         if (!it.editable) {
                             editor.keyListener = null; editor.setTextIsSelectable(true)
                             headersEditor.keyListener = null; headersEditor.setTextIsSelectable(true)
@@ -4983,6 +5230,7 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
                         }
                         edit.isEnabled = true
                     }.onFailure {
+                        decodedBitmap?.recycle()
                         previewText.text = "Response display unavailable. Forward preserves the original response."
                         bodyBadge.text = "Response body unavailable"
                         bodyPreviewText.text = "Response body unavailable. Forward preserves the original response."
