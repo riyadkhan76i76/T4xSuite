@@ -227,7 +227,21 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
     private val renderPending = java.util.concurrent.atomic.AtomicBoolean(false)
     private val renderUpdate = Runnable {
         renderPending.set(false)
-        if (!isFinishing && !isDestroyed) { render(); updateLiveSitemap(); tagOverlay?.onExchangesUpdated() }
+        if (!isFinishing && !isDestroyed) {
+            if (route == Route.BROWSER) {
+                if (proxyReady && !proxy.running) clearWebProxy()
+                val running = proxy.running
+                browserProxyStatus?.apply {
+                    text = "•"
+                    contentDescription = if (running) "Proxy active" else "Proxy stopped"
+                    setTextColor(if (running) 0xFF76C182.toInt() else 0xFF8E9BAE.toInt())
+                }
+                updateLiveSitemap()
+                tagOverlay?.onExchangesUpdated()
+            } else {
+                render(); updateLiveSitemap(); tagOverlay?.onExchangesUpdated()
+            }
+        }
     }
     private var browserButton: TextView? = null
     private var proxyTab: TextView? = null
