@@ -2969,7 +2969,7 @@ class LocalProxy(private val listener: Listener, spoolDirectory: java.io.File? =
             val started = System.nanoTime()
             try {
                 forwardH2(stream, wire, row, rules)
-                row.state = ExchangeState.FORWARDED
+                if (row.state != ExchangeState.DROPPED && row.state != ExchangeState.FAILED) row.state = ExchangeState.FORWARDED
             } catch (failure: Exception) {
                 row.state = if (row.status >= 200) ExchangeState.FORWARDED else ExchangeState.FAILED
                 throw failure
@@ -3100,6 +3100,140 @@ class LocalProxy(private val listener: Listener, spoolDirectory: java.io.File? =
             }
         }
 
+        private fun sendDataChunked(streamId: Int, body: ByteArray, endStreamAtEnd: Boolean) {
+            if (body.isEmpty()) {
+                if (endStreamAtEnd) endStream(streamId)
+                return
+            }
+            var offset = 0
+            while (offset < body.size) {
+                val count = minOf(H2_IO_BUFFER_BYTES, body.size - offset)
+                val end = endStreamAtEnd && offset + count >= body.size
+                sendData(streamId, body.copyOfRange(offset, offset + count), endStreamFlag = end)
+                offset += count
+            }
+        }
+
+        private fun shouldBufferH2Response(method: String, status: Int, mime: String, transfer: String?,
+                                           declaredLength: Long?, rules: List<MatchReplaceRule>): Boolean {
+            val hasBodyRules = rules.any { it.type == MatchReplaceType.RESPONSE_BODY }
+            if (!interceptResponses && !hasBodyRules) return false
+            if (isStreamingResponse(mime, transfer, host) || mime.equals("text/event-stream", true)) return false
+            val noBody = method.equals("HEAD", true) || status in 100..199 || status == 204 || status == 304
+            if (noBody) return declaredLength == null || declaredLength == 0L
+            if (declaredLength != null && declaredLength !in 0L..PlainHttpRequest.MAX_BODY.toLong()) return false
+            return true
+        }
+
+        private fun deliverH2Response(stream: H2Pending, status: Int, rawHeaders: List<Pair<String, String>>,
+                                      body: ByteArray, row: ProxyExchange, rules: List<MatchReplaceRule>,
+                                      onHeadersSent: () -> Unit) {
+            val statusLine = "HTTP/1.1 $status"
+            val noBody = row.method.equals("HEAD", true) || status in 100..199 || status == 204 || status == 304
+            val cleanFields = rawHeaders.filterNot {
+                it.first.equals("transfer-encoding", true) || it.first.equals("trailer", true)
+            }
+            val activeRules = if (noBody) rules.filterNot { it.type == MatchReplaceType.RESPONSE_BODY } else rules
+            val modified = MatchReplaceEngine.applyResponseRules(statusLine, cleanFields, body, activeRules, row.method)
+            val safeFields = modified.headers.filterNot {
+                it.first.equals("transfer-encoding", true) ||
+                    it.first.equals("trailer", true) ||
+                    (!noBody && it.first.equals("content-length", true))
+            }
+            val canonical = (listOf(statusLine) +
+                safeFields.map { (name, value) -> "$name: $value" } +
+                (if (noBody) emptyList() else listOf("Content-Length: ${modified.body.size}")) +
+                "" +
+                modified.body.toString(StandardCharsets.ISO_8859_1)
+            ).joinToString("\r\n")
+            val canonicalHead = canonical.substringBefore("\r\n\r\n") + "\r\n\r\n"
+            row.status = status
+            row.responseHeaders = canonicalHead
+            row.responseBody = modified.body
+            row.responseMime = responseMime(canonicalHead.toByteArray(StandardCharsets.ISO_8859_1))
+            row.protocol = historyProtocol("HTTP/2", row.responseMime)
+            var queueFull = false
+            val paused = if (canonicalHead.length > PlainHttpRequest.MAX_HEAD) null else synchronized(requestQueueLock) {
+                if (!running || !interceptResponses || !interceptRules.matches(row.method, row.target, row.responseMime, response = true)) null else {
+                    val interceptedResponse = InterceptedResponse(row, canonical, decisionLock = requestQueueLock, onResolved = ::removePendingResponse)
+                    if (pendingResponses.offer(interceptedResponse)) {
+                        row.state = ExchangeState.PAUSED
+                        interceptedResponse
+                    } else {
+                        queueFull = true
+                        null
+                    }
+                }
+            }
+            if (queueFull) {
+                row.state = ExchangeState.FAILED
+                changed(row)
+                sendError(stream, 503, "Response interception queue full")
+                onHeadersSent()
+                return
+            }
+            if (paused == null) {
+                val outFields = h2ResponseFields(
+                    status,
+                    row.method,
+                    safeFields,
+                    if (noBody) null else modified.body.size.toLong()
+                )
+                changed(row)
+                sendHeaders(stream.id, status, outFields, noBody || modified.body.isEmpty())
+                onHeadersSent()
+                if (!noBody && modified.body.isNotEmpty()) sendDataChunked(stream.id, modified.body, endStreamAtEnd = true)
+                return
+            }
+            onHeadersSent()
+            val decision = try {
+                withInterceptionTimeout(client) {
+                    listener.waiting(paused)
+                    changed(row, spoolResponse = false)
+                    paused.await()
+                }
+            } finally { removePendingResponse(paused) }
+            when (decision) {
+                is ResponseDecision.Forward -> {
+                    val split = decision.response.indexOf("\r\n\r\n")
+                    if (split < 0) throw IOException("Invalid edited response")
+                    val editedHead = decision.response.substring(0, split)
+                    val editedLines = editedHead.split("\r\n")
+                    val editedStatus = responseStatus(editedHead.toByteArray(StandardCharsets.ISO_8859_1))
+                    if (editedStatus in 100..199) throw IOException("Edited response must be final")
+                    val editedBody = decision.response.substring(split + 4).toByteArray(StandardCharsets.ISO_8859_1)
+                    val editedNoBody = row.method.equals("HEAD", true) || editedStatus in setOf(204, 304)
+                    if (editedNoBody && editedBody.isNotEmpty()) throw IOException("Body forbidden for edited response")
+                    val editedFields = editedLines.drop(1).map {
+                        it.substringBefore(':') to it.substringAfter(':').trim()
+                    }
+                    val outFields = h2ResponseFields(
+                        editedStatus,
+                        row.method,
+                        editedFields,
+                        if (editedNoBody) null else editedBody.size.toLong()
+                    )
+                    row.responseHeaders = editedHead + "\r\n\r\n"
+                    row.responseBody = editedBody
+                    row.status = editedStatus
+                    row.responseMime = responseMime(row.responseHeaders.toByteArray(StandardCharsets.ISO_8859_1))
+                    row.protocol = historyProtocol("HTTP/2", row.responseMime)
+                    row.state = ExchangeState.FORWARDED
+                    changed(row)
+                    sendHeaders(stream.id, editedStatus, outFields, editedNoBody || editedBody.isEmpty())
+                    if (!editedNoBody && editedBody.isNotEmpty()) sendDataChunked(stream.id, editedBody, endStreamAtEnd = true)
+                }
+                ResponseDecision.Drop -> {
+                    sendError(stream, 451, "Response dropped in T4X-SUITE")
+                    changed(row)
+                }
+                ResponseDecision.Timeout -> {
+                    sendError(stream, 504, "Response interception timed out")
+                    changed(row)
+                }
+            }
+        }
+
         private fun forwardUpstreamH2Pooled(stream: H2Pending, conn: UpstreamH2Conn, upstreamStream: UpstreamH2Stream,
                                             request: UpstreamH2RequestBody, row: ProxyExchange,
                                             rules: List<MatchReplaceRule>, onHeadersSent: () -> Unit) {
@@ -3109,6 +3243,24 @@ class LocalProxy(private val listener: Listener, spoolDirectory: java.io.File? =
             val capture = CaptureBuffer(row, { bytes, count -> live?.feed(bytes, count) },
                 mediaCaptureCap(row.responseMime, host))
             var clientEnded = false
+            var intercepted = false
+            var buffering = false
+            var bufferedStatus = 0
+            var bufferedHeaders: List<Pair<String, String>> = emptyList()
+            var bufferedOutFields: List<Pair<String, String>> = emptyList()
+            val bufferedBody = ByteArrayOutputStream()
+            fun flushBufferedToStream() {
+                if (!buffering) return
+                buffering = false
+                sendHeaders(stream.id, bufferedStatus, bufferedOutFields, false)
+                onHeadersSent()
+                val prefix = bufferedBody.toByteArray()
+                bufferedBody.reset()
+                if (prefix.isNotEmpty()) {
+                    capture.add(prefix, prefix.size)
+                    sendDataChunked(stream.id, prefix, endStreamAtEnd = false)
+                }
+            }
             try {
                 var done = false
                 while (!done) {
@@ -3121,10 +3273,34 @@ class LocalProxy(private val listener: Listener, spoolDirectory: java.io.File? =
                             val status = upstreamHead.status ?: throw IOException("Missing upstream status")
                             if (status in 100..199 && status != 101) continue
                             val noBody = row.method.equals("HEAD", true) || status == 204 || status == 304
-                            val modified = MatchReplaceEngine.applyResponseRules("HTTP/1.1 $status",
-                                upstreamHead.headers, ByteArray(0), headerRules, row.method)
                             val originLength = upstreamHead.headers
                                 .singleOrNull { it.first.equals("content-length", true) }?.second?.toLongOrNull()
+                            val headerMime = upstreamHead.headers
+                                .firstOrNull { it.first.equals("content-type", true) }?.second
+                                ?.substringBefore(';')?.trim()?.takeIf { it.isNotBlank() } ?: "text/plain"
+                            if (shouldBufferH2Response(row.method, status, headerMime, null, originLength, rules)) {
+                                if (noBody) {
+                                    deliverH2Response(stream, status, upstreamHead.headers, ByteArray(0), row, rules, onHeadersSent)
+                                    intercepted = true
+                                    clientEnded = true
+                                    return
+                                }
+                                val modified = MatchReplaceEngine.applyResponseRules("HTTP/1.1 $status",
+                                    upstreamHead.headers, ByteArray(0), headerRules, row.method)
+                                bufferedStatus = status
+                                bufferedHeaders = upstreamHead.headers
+                                bufferedOutFields = h2ResponseFields(status, row.method, modified.headers, originLength)
+                                row.status = status
+                                row.responseHeaders = "HTTP/1.1 $status" +
+                                    bufferedOutFields.joinToString("") { "\r\n${it.first}: ${it.second}" } + "\r\n\r\n"
+                                row.responseMime = responseMime(row.responseHeaders.toByteArray(StandardCharsets.ISO_8859_1))
+                                row.protocol = historyProtocol("HTTP/2", row.responseMime)
+                                conn.markStreaming(upstreamStream, false)
+                                buffering = true
+                                continue
+                            }
+                            val modified = MatchReplaceEngine.applyResponseRules("HTTP/1.1 $status",
+                                upstreamHead.headers, ByteArray(0), headerRules, row.method)
                             val outFields = h2ResponseFields(status, row.method, modified.headers, originLength)
                             row.status = status
                             row.responseHeaders = "HTTP/1.1 $status" +
@@ -3146,11 +3322,23 @@ class LocalProxy(private val listener: Listener, spoolDirectory: java.io.File? =
                             conn.consumeUpstreamWindow(upstreamStream, event.flowLength)
                             if (clientEnded) continue
                             if (event.payload.isEmpty()) continue
+                            if (buffering) {
+                                if (bufferedBody.size() + event.payload.size <= PlainHttpRequest.MAX_BODY) {
+                                    bufferedBody.write(event.payload)
+                                    continue
+                                }
+                                flushBufferedToStream()
+                            }
                             capture.add(event.payload, event.payload.size)
                             sendData(stream.id, event.payload)
                         }
                         is UpstreamH2QueuedEvent.End -> {
-                            if (!clientEnded) {
+                            if (buffering) {
+                                buffering = false
+                                deliverH2Response(stream, bufferedStatus, bufferedHeaders, bufferedBody.toByteArray(), row, rules, onHeadersSent)
+                                intercepted = true
+                                clientEnded = true
+                            } else if (!clientEnded) {
                                 endStream(stream.id)
                                 clientEnded = true
                             }
@@ -3158,6 +3346,7 @@ class LocalProxy(private val listener: Listener, spoolDirectory: java.io.File? =
                         }
                         is UpstreamH2QueuedEvent.Trailers -> {
                             if (clientEnded) continue
+                            if (buffering) flushBufferedToStream()
                             val trailers = event.headers.map { it.nameText to it.valueText }
                             sendTrailers(stream.id, trailers)
                             clientEnded = true
@@ -3178,7 +3367,7 @@ class LocalProxy(private val listener: Listener, spoolDirectory: java.io.File? =
                     runCatching { conn.flushOutbound(false) }
                 }
                 live?.close()
-                capture.finish()
+                if (!intercepted) capture.finish()
             }
         }
 
@@ -3202,12 +3391,90 @@ class LocalProxy(private val listener: Listener, spoolDirectory: java.io.File? =
             val method = row.method
             val noBody = method.equals("HEAD", true) || status in 100..199 || status == 204 || status == 304
             val transfer = fields.singleOrNull { it.first == "transfer-encoding" }?.second
-            val length = fields.singleOrNull { it.first == "content-length" }?.second?.toLong()
-            val streaming = isStreamingResponse(responseMime(response), transfer, host)
+            val length = fields.singleOrNull { it.first == "content-length" }?.second?.toLongOrNull()
+            val mime = responseMime(response)
+            val streaming = isStreamingResponse(mime, transfer, host)
             val fixedEmpty = transfer == null && length == 0L
             val bodyless = noBody || fixedEmpty
-            tls.soTimeout = if (streaming) 75_000 else 15_000
             val headerRules = rules.filter { it.type == MatchReplaceType.RESPONSE_HEADER }
+            if (shouldBufferH2Response(method, status, mime, transfer, length, rules)) {
+                val rawHeaderFields = lines.drop(1).filter { ':' in it }
+                    .map { it.substringBefore(':') to it.substringAfter(':').trim() }
+                if (bodyless) {
+                    deliverH2Response(stream, status, rawHeaderFields, ByteArray(0), row, rules) {}
+                    return
+                }
+                val bodyInput = java.io.BufferedInputStream(tls.getInputStream(), H2_IO_BUFFER_BYTES)
+                val modified = MatchReplaceEngine.applyResponseRules(lines.first(), fields, ByteArray(0), headerRules, method)
+                val outFields = h2ResponseFields(status, method, modified.headers, length)
+                when {
+                    transfer != null -> {
+                        val wireBuf = ByteArrayOutputStream()
+                        val entity = ByteArrayOutputStream()
+                        tls.soTimeout = 75_000
+                        try {
+                            copyChunked(bodyInput, wireBuf, entity = entity, maxEntity = PlainHttpRequest.MAX_BODY.toLong())
+                            deliverH2Response(stream, status, rawHeaderFields, entity.toByteArray(), row, rules) {}
+                            return
+                        } catch (limit: ChunkEntityLimit) {
+                            wireBuf.write(limit.line); wireBuf.write(crlf)
+                            val replay = java.io.SequenceInputStream(java.io.ByteArrayInputStream(wireBuf.toByteArray()), bodyInput)
+                            row.status = status
+                            row.responseHeaders = lines.first() + outFields.joinToString("") { "\r\n${it.first}: ${it.second}" } + "\r\n\r\n"
+                            row.responseMime = responseMime(row.responseHeaders.toByteArray(StandardCharsets.ISO_8859_1))
+                            row.protocol = historyProtocol("HTTP/2", row.responseMime)
+                            changed(row)
+                            sendHeaders(stream.id, status, outFields, false)
+                            val capture = CaptureBuffer(row, maxCaptureBytes = mediaCaptureCap(row.responseMime, host))
+                            try { copyChunkedToH2(stream.id, replay, capture) } finally { capture.finish() }
+                            return
+                        } finally { tls.soTimeout = 15_000 }
+                    }
+                    length != null -> {
+                        val body = readExact(bodyInput, length.toInt()) ?: throw EOFException("Truncated response body")
+                        deliverH2Response(stream, status, rawHeaderFields, body, row, rules) {}
+                        return
+                    }
+                    else -> {
+                        val prefix = ByteArrayOutputStream()
+                        val tmp = ByteArray(H2_IO_BUFFER_BYTES)
+                        var overflow: ByteArray? = null
+                        while (true) {
+                            val count = bodyInput.read(tmp)
+                            if (count < 0) break
+                            if (prefix.size() + count > PlainHttpRequest.MAX_BODY) {
+                                overflow = tmp.copyOf(count)
+                                break
+                            }
+                            prefix.write(tmp, 0, count)
+                        }
+                        if (overflow == null) {
+                            deliverH2Response(stream, status, rawHeaderFields, prefix.toByteArray(), row, rules) {}
+                            return
+                        }
+                        row.status = status
+                        row.responseHeaders = lines.first() + outFields.joinToString("") { "\r\n${it.first}: ${it.second}" } + "\r\n\r\n"
+                        row.responseMime = responseMime(row.responseHeaders.toByteArray(StandardCharsets.ISO_8859_1))
+                        row.protocol = historyProtocol("HTTP/2", row.responseMime)
+                        changed(row)
+                        sendHeaders(stream.id, status, outFields, false)
+                        val capture = CaptureBuffer(row, maxCaptureBytes = mediaCaptureCap(row.responseMime, host))
+                        try {
+                            val firstPart = prefix.toByteArray()
+                            if (firstPart.isNotEmpty()) {
+                                capture.add(firstPart, firstPart.size)
+                                sendDataChunked(stream.id, firstPart, endStreamAtEnd = false)
+                            }
+                            capture.add(overflow, overflow.size)
+                            sendDataChunked(stream.id, overflow, endStreamAtEnd = false)
+                            copyUntilCloseToH2(stream.id, bodyInput, capture, streaming)
+                            endStream(stream.id)
+                        } finally { capture.finish() }
+                        return
+                    }
+                }
+            }
+            tls.soTimeout = if (streaming) 75_000 else 15_000
             val modified = MatchReplaceEngine.applyResponseRules(lines.first(), fields, ByteArray(0), headerRules, method)
             val outFields = h2ResponseFields(status, method, modified.headers, length)
             row.status = status
