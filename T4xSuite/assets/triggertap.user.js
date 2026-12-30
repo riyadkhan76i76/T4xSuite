@@ -8855,6 +8855,11 @@
     if (!minimized && showLogs) renderLogs(true);
   });
   bindTap(elClose, () => {
+    if (typeof androidCtrl !== 'undefined' && androidCtrl && typeof androidCtrl.hideHud === 'function') {
+      androidCtrl.hideHud();
+      if (typeof WIN.__TT_ON_HUD_CLOSED__ === 'function') { try { WIN.__TT_ON_HUD_CLOSED__(); } catch {} }
+      return;
+    }
     userAllowedHud = false;
     hudHidden = true;
     root.style.display = 'none';
@@ -35677,9 +35682,20 @@
         if (typeof mountRootEl === 'function') mountRootEl();
         if (typeof root !== 'undefined' && root) root.style.display = 'block';
         if (typeof panel !== 'undefined' && panel) {
+          panel.style.display = 'flex';
           panel.style.opacity = '1';
           panel.style.visibility = 'visible';
           panel.style.pointerEvents = 'auto';
+          try {
+            if (panel.style.left) {
+              const pVw = window.innerWidth || 360;
+              const pVh = window.innerHeight || 640;
+              const pRect = panel.getBoundingClientRect();
+              const maxL = Math.max(4, pVw - Math.min(pRect.width || 240, pVw - 8) - 4);
+              panel.style.left = Math.max(4, Math.min(maxL, pRect.left || 8)) + 'px';
+              panel.style.top = Math.max(4, Math.min(pVh - 48, pRect.top || 6)) + 'px';
+            }
+          } catch {}
         }
         if (typeof crosshair !== 'undefined' && crosshair) crosshair.style.display = 'flex';
         if (typeof crosshair2 !== 'undefined' && crosshair2) crosshair2.style.display = 'flex';
