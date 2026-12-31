@@ -43,6 +43,7 @@ class TagOverlayController(
     private val historyProvider: () -> List<ProxyExchange>,
     private val exchangeReader: (Long) -> ProxyExchange?,
     private val onSendToRepeater: (rawRequest: String, scheme: String) -> Unit,
+    private val prefixReader: (dev.t4xsuite.proxy.HistoryBodyRef, Int) -> ByteArray = { _, _ -> ByteArray(0) },
 ) {
     companion object {
         const val PICK_FILE_REQUEST = 7401
@@ -59,10 +60,11 @@ class TagOverlayController(
             "(function(){var c=window.__TT_ANDROID_CTRL__;if(c&&typeof c.hideHud==='function'){return Boolean(c.hideHud());}return false;})();"
         private const val SHOW_IF_OPEN_JS =
             "(function(){var c=window.__TT_ANDROID_CTRL__;if(c&&!c._userClosed&&typeof c.showHud==='function'){return Boolean(c.showHud());}return false;})();"
-        private const val HISTORY_SYNC_DEBOUNCE_MS = 140L
+        private const val HISTORY_SYNC_DEBOUNCE_MS = 200L
         private const val HISTORY_DISPATCH_TIMEOUT_MS = 1500L
         private const val HISTORY_SEED_MAX_ITEMS = 18
         private const val HISTORY_LIVE_MAX_ITEMS = 16
+        private const val HISTORY_SCAN_WINDOW = 160
         private const val HISTORY_MAX_BODY_BYTES = 8192
         private const val HISTORY_MAX_REQ_CHARS = 2048
         private const val HISTORY_MAX_STREAM_CHARS = 6000
@@ -304,6 +306,7 @@ class TagOverlayController(
             // Fast-skips non-HTTP pages, blank/srcdoc/data/blob frames, and already-booted windows.
             val header = "(function(){try{if(window.__TRIGGERTAP_ACTIVE__||!/^https?:$/i.test(location.protocol))return;" +
                 "window.__TT_START_HIDDEN__=true;" +
+                "window.__TT_APP_DATA_ONLY__=true;" +
                 "if(window.self!==window.top){var _h=String(location.hostname||'').toLowerCase();" +
                 "if(!_h||/(doubleclick|googlesyndication|googletagmanager|google-analytics|facebook\\.net|recaptcha|hcaptcha|cloudflareinsights|hotjar|clarity\\.ms|taboola|outbrain|adservice|sentry\\.io|intercom|crisp\\.chat|tawk\\.to|zendesk|livechat)/i.test(_h))return;}" +
                 "}catch(e){return;}\n"
@@ -547,6 +550,26 @@ class TagOverlayController(
         return false
     }
 
+    private fun decodeBodyPrefix(headers: String, bytes: ByteArray): ByteArray {
+        if (bytes.size < 2) return bytes
+        val isGzipMagic = (bytes[0].toInt() and 0xFF) == 0x1F && (bytes[1].toInt() and 0xFF) == 0x8B
+        val hasGzipHeader = headers.contains("content-encoding: gzip", ignoreCase = true) ||
+            headers.contains("content-encoding:gzip", ignoreCase = true)
+        if (!isGzipMagic && !hasGzipHeader) return bytes
+        return runCatching {
+            java.util.zip.GZIPInputStream(java.io.ByteArrayInputStream(bytes)).use { input ->
+                val out = java.io.ByteArrayOutputStream(minOf(HISTORY_MAX_BODY_BYTES, bytes.size * 2))
+                val buf = ByteArray(1024)
+                while (out.size() < HISTORY_MAX_BODY_BYTES) {
+                    val n = input.read(buf, 0, minOf(buf.size, HISTORY_MAX_BODY_BYTES - out.size()))
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            }
+        }.getOrDefault(bytes)
+    }
+
     private fun extractRowPayload(row: ProxyExchange, streamDeltaOnly: String?): String {
         val sb = StringBuilder(512)
         if (!streamDeltaOnly.isNullOrBlank()) {
@@ -567,13 +590,34 @@ class TagOverlayController(
             } else {
                 sb.append(reqBody)
             }
+        } else {
+            val reqRef = row.requestBodySpool
+            if (reqRef != null && reqRef.length > 0) {
+                val reqPrefix = runCatching { prefixReader(reqRef, HISTORY_MAX_REQ_CHARS) }.getOrNull()
+                if (reqPrefix != null && reqPrefix.isNotEmpty()) {
+                    val reqDecoded = runCatching { String(reqPrefix, Charsets.UTF_8) }.getOrNull()
+                    if (!reqDecoded.isNullOrBlank()) sb.append('\n').append(reqDecoded)
+                }
+            }
         }
-        val bodyBytes = row.responseBody
-        if (bodyBytes.isNotEmpty() && looksTextualBody(row.responseMime, bodyBytes)) {
-            val count = minOf(bodyBytes.size, HISTORY_MAX_BODY_BYTES)
-            val decoded = runCatching { String(bodyBytes, 0, count, Charsets.UTF_8) }.getOrNull()
-            if (!decoded.isNullOrBlank()) {
-                sb.append('\n').append(decoded)
+        val rawBodyBytes = if (row.responseBody.isNotEmpty()) {
+            row.responseBody
+        } else {
+            val respRef = row.responseBodySpool
+            if (respRef != null && respRef.length > 0) {
+                runCatching { prefixReader(respRef, HISTORY_MAX_BODY_BYTES) }.getOrNull() ?: ByteArray(0)
+            } else {
+                ByteArray(0)
+            }
+        }
+        if (rawBodyBytes.isNotEmpty()) {
+            val bodyBytes = decodeBodyPrefix(row.responseHeaders, rawBodyBytes)
+            if (looksTextualBody(row.responseMime, bodyBytes)) {
+                val count = minOf(bodyBytes.size, HISTORY_MAX_BODY_BYTES)
+                val decoded = runCatching { String(bodyBytes, 0, count, Charsets.UTF_8) }.getOrNull()
+                if (!decoded.isNullOrBlank()) {
+                    sb.append('\n').append(decoded)
+                }
             }
         }
         val stream = row.streamLog
@@ -639,11 +683,12 @@ class TagOverlayController(
                 if (rows.isEmpty()) return@execute
 
                 val batch = ArrayList<HistoryPayloadItem>(HISTORY_SEED_MAX_ITEMS)
+                // ExchangeHistory.snapshot() is already newest-first; scan only a bounded head window.
+                val window = if (rows.size > HISTORY_SCAN_WINDOW) rows.subList(0, HISTORY_SCAN_WINDOW) else rows
                 synchronized(streamLogLengths) {
                     if (!historySeeded) {
                         var maxId = lastSeenHistoryId
-                        val recent = rows.sortedByDescending { it.id }
-                        for (row in recent) {
+                        for (row in window) {
                             if (row.id > maxId) maxId = row.id
                             if (row.streamLog.isNotEmpty()) {
                                 streamLogLengths[row.id] = row.streamLog.length
@@ -660,13 +705,16 @@ class TagOverlayController(
                         historySeeded = true
                     } else {
                         var maxId = lastSeenHistoryId
-                        val candidates = rows.filter { row ->
-                            if (row.id > lastSeenHistoryId) return@filter true
+                        val candidates = ArrayList<ProxyExchange>(HISTORY_LIVE_MAX_ITEMS)
+                        for (row in window) {
+                            val isNew = row.id > lastSeenHistoryId
                             val prevLen = streamLogLengths[row.id] ?: -1
-                            row.streamLog.isNotEmpty() && prevLen >= 0 && row.streamLog.length > prevLen
-                        }.sortedBy { it.id }
-
-                        for (row in candidates) {
+                            val hasDelta = !isNew && row.streamLog.isNotEmpty() && prevLen >= 0 && row.streamLog.length > prevLen
+                            if (isNew || hasDelta) candidates.add(row)
+                        }
+                        // Process oldest-to-newest among the new window entries so tag/click order matches live arrival.
+                        for (idx in candidates.size - 1 downTo 0) {
+                            val row = candidates[idx]
                             if (row.id > maxId) maxId = row.id
                             if (isNoiseHistoryRow(row)) {
                                 if (row.streamLog.isNotEmpty()) streamLogLengths[row.id] = row.streamLog.length

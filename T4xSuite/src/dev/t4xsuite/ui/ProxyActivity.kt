@@ -624,7 +624,7 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
     }
 
     override fun changed() {
-        if (sessionAlive.get() && renderPending.compareAndSet(false, true)) main.postDelayed(renderUpdate, 50L)
+        if (sessionAlive.get() && renderPending.compareAndSet(false, true)) main.postDelayed(renderUpdate, 120L)
     }
     override fun waiting(request: InterceptedRequest) {
         if (!sessionAlive.get()) return
@@ -1268,7 +1268,7 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
         page.requestApplyInsets()
         select(Route.BROWSER)
         aiController = AiWindowController(this, wallpaperHost, aiBridge, aiSessionState)
-        tagOverlay = TagOverlayController(this, wallpaperHost, ::aiHistoryRows, ::aiHistoryRead, ::openRepeaterDraft).also { controller ->
+        tagOverlay = TagOverlayController(this, wallpaperHost, ::aiHistoryRows, ::aiHistoryRead, ::openRepeaterDraft, proxy::loadBodyPrefix).also { controller ->
             web?.let { controller.attachWebView(it) }
         }
     }
@@ -2580,8 +2580,8 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
         config.addView(buildMatchReplaceCard(), layout(top = 12))
         val request = liquid.column()
         interceptRulesButton = matchReplaceButton("Intercept Rules") { showInterceptRules() }
-        dropAllButton = matchReplaceButton("Drop All", 0xFFCC5652.toInt()) { proxy.resolveAllPaused(drop = true); renderPaused() }
-        forwardAllButton = matchReplaceButton("Forward All") { proxy.resolveAllPaused(drop = false); renderPaused() }
+        dropAllButton = matchReplaceButton("Drop All", 0xFFCC5652.toInt()) { proxy.resolveAllPaused(drop = true); changed() }
+        forwardAllButton = matchReplaceButton("Forward All") { proxy.resolveAllPaused(drop = false); changed() }
         request.addView(actions(interceptRulesButton!!, dropAllButton!!, forwardAllButton!!), layout(top = 8))
         val queue = liquid.row()
         queue.addView(text("Intercept queue", 18, p.foreground).apply { isAccessibilityHeading = true }, LinearLayout.LayoutParams(0, CONTENT, 1f))
@@ -4737,9 +4737,24 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
         val rows = pausedRows ?: return
         val requests = proxy.pending()
         val responses = proxy.pendingResponses()
-        val active = requests.map { "request:${it.exchange.id}" }.toSet() + responses.map { "response:${it.exchange.id}" }
-        pauseCards.keys.toList().filter { it !in active }.forEach { key -> rows.removeView(pauseCards.remove(key)) }
-        requests.forEach { request ->
+        val maxCards = 6
+        val visibleRequests = when (pauseFilter) {
+            PauseFilter.RESPONSE -> emptyList()
+            else -> requests.take(maxCards)
+        }
+        val remainingSlots = (maxCards - visibleRequests.size).coerceAtLeast(0)
+        val visibleResponses = when (pauseFilter) {
+            PauseFilter.REQUEST -> emptyList()
+            else -> responses.take(remainingSlots)
+        }
+        val active = visibleRequests.map { "request:${it.exchange.id}" }.toSet() +
+            visibleResponses.map { "response:${it.exchange.id}" }.toSet()
+        pauseCards.keys.toList().filter { it !in active }.forEach { key ->
+            pauseCards.remove(key)?.let { removed ->
+                rows.removeView(removed)
+            }
+        }
+        visibleRequests.forEach { request ->
             val key = "request:${request.exchange.id}"
             if (key !in pauseCards) {
                 val card = interceptionCard(request.exchange, request.rawRequest, false, request.queueNumber) { edited ->
@@ -4751,7 +4766,7 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
                 LiquidMotion.enter(card)
             }
         }
-        responses.forEach { response ->
+        visibleResponses.forEach { response ->
             val key = "response:${response.exchange.id}"
             if (key !in pauseCards) {
                 val card = interceptionCard(response.exchange, response.rawResponse, true) { edited ->
@@ -4777,8 +4792,10 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
             text = if (enabled) "● Intercept Rules" else "Intercept Rules"
             contentDescription = "Intercept Rules, ${if (enabled) "enabled" else "disabled"}"
         }
-        queueLabel?.text = if (active.isEmpty()) "No paused traffic · Enable interception in Config" else
-            "${requests.size} request(s) · ${responses.size} response(s) paused"
+        val shown = visibleRequests.size + visibleResponses.size
+        queueLabel?.text = if (count == 0) "No paused traffic · Enable interception in Config"
+        else if (count > shown) "${requests.size} request(s) · ${responses.size} response(s) paused · showing first $shown"
+        else "${requests.size} request(s) · ${responses.size} response(s) paused"
         applyPauseFilter(requests.size, responses.size)
     }
 
@@ -5150,16 +5167,17 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
         card.addView(headersPreview, LinearLayout.LayoutParams(MATCH, dp(180)).apply { topMargin = dp(8) })
         card.addView(bodyPreview, LinearLayout.LayoutParams(MATCH, dp(220)).apply { topMargin = dp(8) })
 
+        var pendingRawEditorText: String = if (response) "" else raw
         val editor = EditText(this).apply {
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             liquid.editor(this)
-            setText(if (response) "" else raw)
+            setText(if (editorsPopulated) raw else "")
             minLines = 7; maxLines = 14
             contentDescription = if (response) "Paused response editor" else "Paused raw request editor"
             LiquidMotion.watch(this)
             visibility = View.GONE
         }
-        var initialEditorText = if (response) "" else raw
+        var initialEditorText = if (editorsPopulated) raw else ""
         var projection: HttpMessageEditor.ResponseProjection? = null
         var loadedDecodedPreview: String? = null
         var loadedFormattedBody: CharSequence? = null
@@ -5364,6 +5382,10 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
             if (editorsPopulated) return
             editorsPopulated = true
             syncingMessage = true
+            if (editor.text.isEmpty() && pendingRawEditorText.isNotEmpty()) {
+                editor.setText(pendingRawEditorText)
+                initialEditorText = editor.text.toString()
+            }
             headersEditor.setText(cachedHead)
             if (loadedIsBinary) {
                 bodyEditor.setText("")
@@ -5478,10 +5500,10 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
                         val rawType = bodyContentType(rawHead)
                         val encoded = hasContentEncoding(rawHead)
                         val candidateBytes = if (encoded) {
-                            runCatching { RepeaterClient.capture(raw, exchange.method, maxDecodedBytes = RepeaterClient.MAX_RESPONSE).imageBytes() }.getOrNull()
+                            runCatching { RepeaterClient.capture(raw, exchange.method, maxDecodedBytes = 1024 * 1024).imageBytes() }.getOrNull()
                         } else {
                             val bodyLen = raw.length - (splitIdx + 4)
-                            if (bodyLen in 1..(4 * 1024 * 1024)) raw.substring(splitIdx + 4).toByteArray(Charsets.ISO_8859_1) else null
+                            if (bodyLen in 1..(1024 * 1024)) raw.substring(splitIdx + 4).toByteArray(Charsets.ISO_8859_1) else null
                         }
                         if (candidateBytes != null && candidateBytes.isNotEmpty() &&
                             ((rawType.startsWith("image/") && rawType != "image/svg+xml") || responseHasImageMagic(candidateBytes))) {
@@ -5525,8 +5547,14 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
                         } else {
                             applyPreviewText(previewText, cappedRawPreview)
                         }
-                        editor.setText(it.editorText)
-                        initialEditorText = editor.text.toString()
+                        pendingRawEditorText = it.editorText
+                        if (isEditing) {
+                            editorsPopulated = true
+                            editor.setText(it.editorText)
+                            initialEditorText = editor.text.toString()
+                        } else {
+                            initialEditorText = it.editorText
+                        }
                         loadedDecodedPreview = previewBody
                         loadedFormattedBody = formattedPreview
                         loadedImageMeta = imageMeta
@@ -5538,7 +5566,6 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
                             bodyEditor.setTextIsSelectable(true)
                         }
                         if (isEditing) {
-                            editorsPopulated = true
                             headersEditor.setText(loadedHead)
                             bodyEditor.setText(if (loadedIsBinary) "" else (prettyBody ?: loadedBody))
                         }
@@ -5577,16 +5604,22 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
         val forwardButton = liquid.cardTextButton("Forward", primary = true) {
             try {
                 pendingTextSync?.let { main.removeCallbacks(it); pendingTextSync = null }
-                val edited = if (!isDirty) null else editor.text.toString().takeIf { it != initialEditorText }
+                val edited = if (!isDirty || !editorsPopulated) null else editor.text.toString().takeIf { it != initialEditorText }
                 val wire = if (response && edited != null) checkNotNull(projection).forward(edited) else edited
-                if (forward(wire)) render()
+                if (forward(wire)) changed()
                 else {
                     error.text = "The message expired, was already forwarded, or contains invalid framing. Keep a valid HTTP/1.1 start line and headers."
                     error.visibility = View.VISIBLE
-                    renderPaused()
+                    changed()
                 }
             } catch (problem: IllegalArgumentException) {
                 error.text = problem.message ?: "Invalid message. Check the request line and headers."
+                error.visibility = View.VISIBLE
+            } catch (problem: Exception) {
+                error.text = problem.message ?: "Could not forward edited message. Try Forward without editing."
+                error.visibility = View.VISIBLE
+            } catch (_: OutOfMemoryError) {
+                error.text = "Message too large to edit safely. Tap Edit off and Forward original."
                 error.visibility = View.VISIBLE
             }
         }

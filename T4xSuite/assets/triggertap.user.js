@@ -97,7 +97,7 @@
     "apiGateHoldMs": 90,
     "reqableCapture": true,
     "autoRetryTls": false,
-    "tlsMaxRetries": 4,
+    "tlsMaxRetries": 0,
     "retryBaseMs": 180,
     "requestTimeoutMs": 4500,
     "jitterMs": 75,
@@ -105,7 +105,7 @@
     "cashoutMaxRetries": 4,
     "singleTapInstant": true,
     "cashoutHotkeyCode": "F9",
-    "tlsNotifyEnabled": true,
+    "tlsNotifyEnabled": false,
     "headerPulseGlow": true,
     "ucmieEnabled": true,
     "ucmieStrongThreshold": 70,
@@ -20924,12 +20924,9 @@
     }
 
     function setTlsRetryConfig(enabled, maxRetries, fromBroadcast, notifyEnabled, extraCfg) {
-      const en = Boolean(enabled);
-      const mr = Math.max(1, Math.min(8, Math.round(Number(maxRetries) || 4)));
-      const nt = notifyEnabled === undefined ? (CFG.tlsNotifyEnabled !== false) : Boolean(notifyEnabled);
-      CFG.autoRetryTls = en;
-      CFG.tlsMaxRetries = mr;
-      CFG.tlsNotifyEnabled = nt;
+      CFG.autoRetryTls = false;
+      CFG.tlsMaxRetries = 0;
+      CFG.tlsNotifyEnabled = false;
       if (extraCfg && typeof extraCfg === 'object') {
         if (typeof extraCfg.retryBaseMs === 'number') CFG.retryBaseMs = Math.max(50, Math.min(3000, Math.round(extraCfg.retryBaseMs)));
         if (typeof extraCfg.requestTimeoutMs === 'number') CFG.requestTimeoutMs = Math.max(1000, Math.min(15000, Math.round(extraCfg.requestTimeoutMs)));
@@ -20939,31 +20936,14 @@
         if (typeof extraCfg.singleTapInstant === 'boolean') CFG.singleTapInstant = extraCfg.singleTapInstant;
         if (typeof extraCfg.cashoutHotkeyCode === 'string' && extraCfg.cashoutHotkeyCode.trim()) CFG.cashoutHotkeyCode = extraCfg.cashoutHotkeyCode.trim();
       }
-      const savedObj = {
-        enabled: en,
-        maxRetries: mr,
-        notifyEnabled: nt,
-        retryBaseMs: CFG.retryBaseMs,
-        requestTimeoutMs: CFG.requestTimeoutMs,
-        jitterMs: CFG.jitterMs,
-        cashoutRetryEnabled: CFG.cashoutRetryEnabled !== false,
-        cashoutMaxRetries: CFG.cashoutMaxRetries,
-        singleTapInstant: CFG.singleTapInstant !== false,
-        cashoutHotkeyCode: CFG.cashoutHotkeyCode || 'F9'
-      };
-      try { localStorage.setItem('__tt_tls_retry_cfg_v1', JSON.stringify(savedObj)); } catch {}
-      try { syncTurboCfg(true, true); } catch {}
-      if (!fromBroadcast && bgChannel) {
-        try { bgChannel.postMessage(Object.assign({ type: 'tt_tls_retry_cfg', ts: Date.now() }, savedObj)); } catch {}
-      }
-      return savedObj;
+      return getTlsRetryConfig();
     }
 
     function getTlsRetryConfig() {
       return {
-        enabled: Boolean(CFG.autoRetryTls),
-        maxRetries: Math.max(1, Math.min(8, Math.round(Number(CFG.tlsMaxRetries) || 4))),
-        notifyEnabled: CFG.tlsNotifyEnabled !== false,
+        enabled: false,
+        maxRetries: 0,
+        notifyEnabled: false,
         retryBaseMs: Math.max(50, Math.min(3000, Math.round(Number(CFG.retryBaseMs) || 180))),
         requestTimeoutMs: Math.max(1000, Math.min(15000, Math.round(Number(CFG.requestTimeoutMs) || 4500))),
         jitterMs: Math.max(0, Math.min(500, Math.round(Number(CFG.jitterMs) || 75))),
@@ -20974,102 +20954,9 @@
       };
     }
 
-    let _toastEl = null;
-    let _toastTimer = null;
-    let _lastNotifAt = 0;
-    const _notifByKey = new Map();
-
-    function showTlsToast(title, body, kind) {
-      try {
-        if (!document.body) return;
-        if (!_toastEl) {
-          _toastEl = document.createElement('div');
-          _toastEl.id = '__tt_tls_toast';
-          _toastEl.style.cssText = 'position:fixed;right:12px;bottom:14px;z-index:2147483647;max-width:300px;padding:9px 11px;border-radius:10px;font-family:-apple-system,BlinkMacSystemFont,sans-serif;font-size:11px;line-height:1.35;color:#fef2f2;pointer-events:none;box-shadow:0 10px 28px rgba(0,0,0,0.55);border:1px solid rgba(251,191,36,0.55);background:rgba(20,5,8,0.97);transition:opacity 0.2s ease;';
-          document.body.appendChild(_toastEl);
-        }
-        const accent = kind === 'recovered' ? '#34d399' : (kind === 'retry' ? '#fbbf24' : '#fb7185');
-        _toastEl.style.borderColor = accent;
-        _toastEl.textContent = '';
-        const t = document.createElement('div');
-        t.style.cssText = 'font-weight:800;font-size:11px;margin-bottom:2px;color:' + accent + ';';
-        t.textContent = title;
-        const b = document.createElement('div');
-        b.style.cssText = 'font-size:10px;color:#fee2e2;word-break:break-word;';
-        b.textContent = body;
-        _toastEl.appendChild(t);
-        _toastEl.appendChild(b);
-        _toastEl.style.opacity = '1';
-        if (_toastTimer) clearTimeout(_toastTimer);
-        _toastTimer = setTimeout(() => {
-          try { if (_toastEl) _toastEl.style.opacity = '0'; } catch {}
-        }, 4800);
-      } catch {}
-    }
-
-    let _lastNotifPhase = '';
-    function notifyTlsEvent(phase, url, method, attempt, maxRetries, errClass, msg) {
-      if (CFG.tlsNotifyEnabled === false) return;
-      const nowN = Date.now();
-      let hostLbl = '';
-      try { hostLbl = new URL(url, location.href).host; } catch { hostLbl = String(url || '').slice(0, 42); }
-      const key = phase + '|' + hostLbl;
-      if (_lastNotifPhase === phase && (nowN - _lastNotifAt) < 1200) return;
-      if (_notifByKey.has(key) && (nowN - _notifByKey.get(key)) < 4500) return;
-      _lastNotifAt = nowN;
-      _lastNotifPhase = phase;
-      _notifByKey.set(key, nowN);
-      if (_notifByKey.size > 40) {
-        const firstK = _notifByKey.keys().next().value;
-        _notifByKey.delete(firstK);
-      }
-
-      const title = phase === 'retry'
-        ? 'TriggerTap · Auto-Retry Triggered'
-        : (phase === 'recovered' ? 'TriggerTap · TLS Connection Recovered' : 'TriggerTap · TLS Handshake Failure');
-      const body = (method || 'GET') + ' ' + hostLbl + (phase === 'retry'
-        ? (' — Retry ' + attempt + '/' + maxRetries + ' (' + (errClass || 'TLS_OR_NETWORK') + ')')
-        : (phase === 'recovered'
-            ? (' — Recovered after ' + attempt + ' retry(s)')
-            : (' — ' + (errClass || 'TLS_OR_NETWORK') + ': ' + String(msg || 'network reset').slice(0, 90))));
-
-      showTlsToast(title, body, phase);
-
-      let gmSent = false;
-      try {
-        if (typeof GM_notification === 'function') {
-          GM_notification({ title, text: body, timeout: 4500 });
-          gmSent = true;
-        }
-      } catch { gmSent = false; }
-      if (!gmSent) {
-        try {
-          if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-            const n = new Notification(title, { body, tag: 'tt_tls_' + hostLbl });
-            setTimeout(() => { try { n.close(); } catch {} }, 4500);
-          }
-        } catch {}
-      }
-    }
-
-    try {
-      const savedRetry = localStorage.getItem('__tt_tls_retry_cfg_v1');
-      if (savedRetry) {
-        const parsedRetry = JSON.parse(savedRetry);
-        if (parsedRetry && typeof parsedRetry === 'object') {
-          CFG.autoRetryTls = Boolean(parsedRetry.enabled);
-          CFG.tlsMaxRetries = Math.max(1, Math.min(8, Math.round(Number(parsedRetry.maxRetries) || 4)));
-          if (parsedRetry.notifyEnabled !== undefined) CFG.tlsNotifyEnabled = Boolean(parsedRetry.notifyEnabled);
-          if (typeof parsedRetry.retryBaseMs === 'number') CFG.retryBaseMs = Math.max(50, Math.min(3000, Math.round(parsedRetry.retryBaseMs)));
-          if (typeof parsedRetry.requestTimeoutMs === 'number') CFG.requestTimeoutMs = Math.max(1000, Math.min(15000, Math.round(parsedRetry.requestTimeoutMs)));
-          if (typeof parsedRetry.jitterMs === 'number') CFG.jitterMs = Math.max(0, Math.min(500, Math.round(parsedRetry.jitterMs)));
-          if (typeof parsedRetry.cashoutRetryEnabled === 'boolean') CFG.cashoutRetryEnabled = parsedRetry.cashoutRetryEnabled;
-          if (typeof parsedRetry.cashoutMaxRetries === 'number') CFG.cashoutMaxRetries = Math.max(1, Math.min(8, Math.round(parsedRetry.cashoutMaxRetries)));
-          if (typeof parsedRetry.singleTapInstant === 'boolean') CFG.singleTapInstant = parsedRetry.singleTapInstant;
-          if (typeof parsedRetry.cashoutHotkeyCode === 'string' && parsedRetry.cashoutHotkeyCode.trim()) CFG.cashoutHotkeyCode = parsedRetry.cashoutHotkeyCode.trim();
-        }
-      }
-    } catch {}
+    function showTlsToast() {}
+    function notifyTlsEvent() {}
+    try { localStorage.removeItem('__tt_tls_retry_cfg_v1'); } catch {}
 
     let _r3Cache = null;
     let _r3CacheAt = 0;
@@ -24511,152 +24398,7 @@
       hk.appendChild(mkEl('div', 'color:#fca5a5;font-size:8.5px;', 'Cap:' + ls.aggCap + ' · Err:' + ls.aggErr + ' · Rehook:' + ls.aggRe + ' · Mode:' + ((typeof pageWorldActive !== 'undefined' && pageWorldActive) ? 'PAGE' : (ls.fbActive ? 'SANDBOX' : 'BRIDGE'))));
       wrap.appendChild(hk);
 
-      // Compact HTTPS / TLS Diagnostics & One-Click Repair Card
-      const ds = FORENSIC7_V1.getDiagnosticsSummary();
-      const protoStr = Object.keys(ds.protos).length
-        ? Object.keys(ds.protos).sort((a, b) => ds.protos[b] - ds.protos[a]).slice(0, 2).map((k) => k + ':' + ds.protos[k]).join(' · ')
-        : 'HTTPS';
-      const diagCard = mkEl('div', f7CardStyle('display:flex;flex-direction:column;gap:4px;border-color:' + (ds.tlsFails > 0 ? 'rgba(244,63,94,0.55)' : (ds.issues > 0 ? 'rgba(245,158,11,0.45)' : 'rgba(16,185,129,0.4)')) + ';'));
-      const diagHdr = mkEl('div', 'display:flex;justify-content:space-between;align-items:center;gap:6px;');
-      diagHdr.appendChild(mkEl('span', 'font-weight:800;font-size:9px;color:' + (ds.tlsFails > 0 ? '#fda4af' : (ds.issues > 0 ? '#fcd34d' : '#6ee7b7')) + ';', 'TLS / HTTPS Diag (' + protoStr + ')'));
-      const bRepair = mkEl('button', f7BtnStyle(true, 'green'), '⚡ Repair All');
-      bRepair.type = 'button';
-      const diagMsg = mkEl('div', 'font-size:8px;color:#fca5a5;line-height:1.35;',
-        'TLS:' + (ds.avgTlsMs != null ? ds.avgTlsMs + 'ms' : (ds.restricted > 0 ? 'TAO(' + ds.restricted + ')' : 'N/A')) +
-        ' · TTFB:' + (ds.avgTtfbMs != null ? ds.avgTtfbMs + 'ms' : 'N/A') +
-        ' · Recov:' + ds.recovered +
-        ' · Issues:' + ds.issues + ' (TLS:' + ds.tlsFails + ' JSON:' + ds.unparsedJson + ' Gap:' + ds.gaps + ')');
-      bRepair.onclick = () => {
-        const res = FORENSIC7_V1.repairHttpsHooksNow();
-        diagMsg.textContent = '✓ ' + res.summary;
-        diagMsg.style.color = '#6ee7b7';
-        setTimeout(() => { try { renderLogs(true); } catch {} }, 650);
-      };
-      diagHdr.appendChild(bRepair);
-      diagCard.appendChild(diagHdr);
-      const retryCfg = FORENSIC7_V1.getTlsRetryConfig();
-      const retryRow = mkEl('div', 'display:flex;justify-content:space-between;align-items:center;gap:4px;flex-wrap:wrap;');
-      const bRetryToggle = mkEl('button', f7BtnStyle(retryCfg.enabled, 'green'), 'Retry TLS: ' + (retryCfg.enabled ? 'ON' : 'OFF'));
-      bRetryToggle.type = 'button';
-      bRetryToggle.onclick = () => {
-        const cur = FORENSIC7_V1.getTlsRetryConfig();
-        FORENSIC7_V1.setTlsRetryConfig(!cur.enabled, cur.maxRetries, false, cur.notifyEnabled);
-        renderLogs(true);
-      };
-      const bRetryCnt = mkEl('button', f7BtnStyle(retryCfg.enabled), 'Max ' + retryCfg.maxRetries + '×');
-      bRetryCnt.type = 'button';
-      bRetryCnt.onclick = () => {
-        const cur = FORENSIC7_V1.getTlsRetryConfig();
-        const nextMax = cur.maxRetries >= 3 ? 1 : (cur.maxRetries + 1);
-        FORENSIC7_V1.setTlsRetryConfig(cur.enabled, nextMax, false, cur.notifyEnabled);
-        renderLogs(true);
-      };
-      const bAlerts = mkEl('button', f7BtnStyle(retryCfg.notifyEnabled, 'green'), '🔔 Alerts: ' + (retryCfg.notifyEnabled ? 'ON' : 'OFF'));
-      bAlerts.type = 'button';
-      bAlerts.onclick = () => {
-        const cur = FORENSIC7_V1.getTlsRetryConfig();
-        const nextN = !cur.notifyEnabled;
-        FORENSIC7_V1.setTlsRetryConfig(cur.enabled, cur.maxRetries, false, nextN);
-        if (nextN && typeof Notification !== 'undefined' && Notification.permission === 'default') {
-          try { Notification.requestPermission(); } catch {}
-        }
-        renderLogs(true);
-      };
-      retryRow.appendChild(bRetryToggle);
-      retryRow.appendChild(bRetryCnt);
-      retryRow.appendChild(bAlerts);
-      if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
-        const bPerm = mkEl('button', f7BtnStyle(false), 'Allow Desktop');
-        bPerm.type = 'button';
-        bPerm.onclick = () => {
-          try { Notification.requestPermission().then(() => renderLogs(true)); } catch {}
-        };
-        retryRow.appendChild(bPerm);
-      }
-      const bSslCheck = mkEl('button', f7BtnStyle(false), '🔒 SSL Check');
-      bSslCheck.type = 'button';
-      const sslOutEl = mkEl('div', 'font-size:8px;line-height:1.35;color:' + (targetWin.__ttLastSslColor || '#fca5a5') + ';display:' + (targetWin.__ttLastSslMsg ? 'block' : 'none') + ';', targetWin.__ttLastSslMsg || '');
-      const saveSslOut = (msg, color) => {
-        targetWin.__ttLastSslMsg = msg;
-        targetWin.__ttLastSslColor = color;
-        sslOutEl.textContent = msg;
-        sslOutEl.style.color = color;
-        sslOutEl.style.display = msg ? 'block' : 'none';
-      };
-      bSslCheck.onclick = () => {
-        bSslCheck.disabled = true;
-        bSslCheck.textContent = 'Checking...';
-        const targetOrigin = (location && location.origin && location.origin.indexOf('https://') === 0) ? location.origin : '';
-        if (!targetOrigin) {
-          saveSslOut('⚠ Page is not HTTPS (' + (location ? location.protocol : 'unknown') + ')', '#fda4af');
-          bSslCheck.disabled = false;
-          bSslCheck.textContent = '🔒 SSL Check';
-          return;
-        }
-        const probeUrl = targetOrigin + '/';
-        const t0 = performance.now();
-        const renderSslRes = (status, hdrText) => {
-          const rtt = Math.max(1, Math.round(performance.now() - t0));
-          const hLow = String(hdrText || '').toLowerCase();
-          const hasHsts = hLow.indexOf('strict-transport-security:') !== -1;
-          const hasAlt = hLow.indexOf('alt-svc:') !== -1;
-          let proto = 'HTTPS';
-          let tlsMsTxt = 'TAO';
-          try {
-            const ents = performance.getEntriesByType ? performance.getEntriesByType('resource') : [];
-            for (let ei = ents.length - 1; ei >= 0; ei--) {
-              const ent = ents[ei];
-              if (ent && ent.nextHopProtocol) {
-                proto = String(ent.nextHopProtocol);
-                if (ent.secureConnectionStart > 0 && ent.connectEnd >= ent.secureConnectionStart) {
-                  tlsMsTxt = Math.round(ent.connectEnd - ent.secureConnectionStart) + 'ms';
-                }
-                break;
-              }
-            }
-          } catch {}
-          saveSslOut('🔒 ' + location.hostname + ' · HTTP ' + status + ' · ' + rtt + 'ms · ' + proto + ' (TLS:' + tlsMsTxt + ') · HSTS:' + (hasHsts ? 'YES' : 'NO') + ' · AltSvc:' + (hasAlt ? 'YES' : 'NO') + ' · Note: raw X.509/cipher needs server check', status > 0 ? '#fca5a5' : '#fda4af');
-          bSslCheck.disabled = false;
-          bSslCheck.textContent = '🔒 SSL Check';
-        };
-        if (typeof GM_xmlhttpRequest === 'function') {
-          try {
-            GM_xmlhttpRequest({
-              method: 'HEAD',
-              url: probeUrl,
-              timeout: 5000,
-              onload: (r) => renderSslRes(r.status || 200, r.responseHeaders || ''),
-              onerror: () => {
-                saveSslOut('⚠ HTTPS probe failed (TLS/network error)', '#fda4af');
-                bSslCheck.disabled = false;
-                bSslCheck.textContent = '🔒 SSL Check';
-              },
-              ontimeout: () => {
-                saveSslOut('⚠ HTTPS probe timed out (5s)', '#fcd34d');
-                bSslCheck.disabled = false;
-                bSslCheck.textContent = '🔒 SSL Check';
-              }
-            });
-            return;
-          } catch {}
-        }
-        fetch(probeUrl, { method: 'HEAD', cache: 'no-store' })
-          .then((r) => {
-            const hs = [];
-            try { r.headers.forEach((v, k) => hs.push(k + ': ' + v)); } catch {}
-            renderSslRes(r.status, hs.join('\n'));
-          })
-          .catch(() => {
-            saveSslOut('⚠ HTTPS probe failed (TLS/network error)', '#fda4af');
-            bSslCheck.disabled = false;
-            bSslCheck.textContent = '🔒 SSL Check';
-          });
-      };
-      retryRow.appendChild(bSslCheck);
-      diagCard.appendChild(retryRow);
-      diagCard.appendChild(diagMsg);
-      diagCard.appendChild(sslOutEl);
-      wrap.appendChild(diagCard);
+      // SSL/TLS diagnostics and SSL Check UI removed (traffic is supplied directly by T4xSuite).
     } else if (curSub === 'reqres') {
       const pairs = FORENSIC7_V1.buildHttpPairs();
       const fMode = FORENSIC7_V1.getHttpFilter();
@@ -28987,8 +28729,9 @@
     if (typeof c.apiFirstGate === 'boolean') CFG.apiFirstGate = c.apiFirstGate;
     if (typeof c.apiGateHoldMs === 'number') CFG.apiGateHoldMs = Math.max(0, Math.min(200, Math.round(c.apiGateHoldMs)));
     if (typeof c.reqableCapture === 'boolean') CFG.reqableCapture = c.reqableCapture;
-    if (typeof c.autoRetryTls === 'boolean') CFG.autoRetryTls = c.autoRetryTls;
-    if (typeof c.tlsMaxRetries === 'number') CFG.tlsMaxRetries = Math.max(1, Math.min(8, Math.round(c.tlsMaxRetries)));
+    CFG.autoRetryTls = false;
+    CFG.tlsMaxRetries = 0;
+    CFG.tlsNotifyEnabled = false;
     if (typeof c.retryBaseMs === 'number') CFG.retryBaseMs = Math.max(50, Math.min(3000, Math.round(c.retryBaseMs)));
     if (typeof c.requestTimeoutMs === 'number') CFG.requestTimeoutMs = Math.max(1000, Math.min(15000, Math.round(c.requestTimeoutMs)));
     if (typeof c.jitterMs === 'number') CFG.jitterMs = Math.max(0, Math.min(500, Math.round(c.jitterMs)));
@@ -30143,11 +29886,7 @@
       apiHealth.hookReinstalls += 1;
       scheduleApiHealthWrite(true);
     } else if (d.kind === 'tls_alert') {
-      try {
-        if (typeof FORENSIC7_V1 !== 'undefined' && FORENSIC7_V1.notifyTlsEvent) {
-          FORENSIC7_V1.notifyTlsEvent(d.phase || 'fail', d.url || '', d.method || 'GET', d.attempt || 0, d.maxRetries || 4, d.errorClass || 'TLS_OR_NETWORK', d.message || '');
-        }
-      } catch {}
+      return;
     } else if (d.kind === 'net_resilience') {
       try {
         const resPayload = {
@@ -30434,7 +30173,7 @@
     }
   };
   const scheduleSandboxFallback = (delayMs) => {
-    if (pageWorldActive || pageReadyConfirmed || sandboxFallbacksInstalled) return;
+    if (WIN.__TT_APP_DATA_ONLY__ || pageWorldActive || pageReadyConfirmed || sandboxFallbacksInstalled) return;
     if (!delayMs || delayMs <= 0) {
       cancelSandboxFallbackTimer();
       installSandboxFallbacks();
@@ -30536,7 +30275,7 @@
       }
     } catch {}
   };
-  if (true) {
+  if (!WIN.__TT_APP_DATA_ONLY__) {
     try {
       document.addEventListener('__TT_PAGE_READY__', onPageReadyEvent);
       document.addEventListener('__TT_PAGE_UNLOCK__', onPageUnlockEvent);
@@ -30778,8 +30517,8 @@
           apiFirstGate: CFG.apiFirstGate !== false,
           apiGateHoldMs: Math.max(0, Math.min(500, Number(CFG.apiGateHoldMs) || 0)),
           reqableCapture: CFG.reqableCapture !== false,
-          autoRetryTls: Boolean(CFG.autoRetryTls),
-          tlsMaxRetries: Math.max(1, Math.min(8, Math.round(Number(CFG.tlsMaxRetries) || 4))),
+          autoRetryTls: false,
+          tlsMaxRetries: 0,
           retryBaseMs: Math.max(50, Math.min(3000, Math.round(Number(CFG.retryBaseMs) || 180))),
           requestTimeoutMs: Math.max(1000, Math.min(15000, Math.round(Number(CFG.requestTimeoutMs) || 4500))),
           jitterMs: Math.max(0, Math.min(500, Math.round(Number(CFG.jitterMs) || 75))),
@@ -33419,7 +33158,7 @@
     sandboxFallbacksInstalled = false;
   };
   installSandboxFallbacks = () => {
-    if (sandboxFallbacksInstalled || pageWorldActive || pageReadyConfirmed || targetWin.__ttPageHooked || window.__ttPageHooked) return;
+    if (WIN.__TT_APP_DATA_ONLY__ || sandboxFallbacksInstalled || pageWorldActive || pageReadyConfirmed || targetWin.__ttPageHooked || window.__ttPageHooked) return;
     sandboxFallbacksInstalled = true;
     // Tell MV3 early MAIN-world bootstrap to stop immediately so frames are never double-processed on strict-CSP sites
     try { document.dispatchEvent(new CustomEvent('__TT_MV3_STOP_EARLY__')); } catch {}

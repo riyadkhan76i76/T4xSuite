@@ -61,6 +61,8 @@ private const val H2_WRITE_BATCH_BYTES = 64 * 1024
 private const val H2_WRITE_FLUSH_DELAY_MS = 2L
 /** Binary media chunks keep only a small History prefix instead of the full HTML/JSON capture. */
 private const val MEDIA_CAPTURE_BYTES = 256L * 1024L
+/** Cap buffered manual response interception bodies so large bundles stream directly without OOM/ANR. */
+private const val MAX_INTERCEPT_BODY = 2 * 1024 * 1024
 
 /** Live SSE/WebSocket detail log retained per History row, independent of the body prefix. */
 private const val MAX_STREAM_LOG = MAX_SESSION_STREAM_LOG
@@ -3122,7 +3124,8 @@ class LocalProxy(private val listener: Listener, spoolDirectory: java.io.File? =
             if (isStreamingResponse(mime, transfer, host) || mime.equals("text/event-stream", true)) return false
             val noBody = method.equals("HEAD", true) || status in 100..199 || status == 204 || status == 304
             if (noBody) return declaredLength == null || declaredLength == 0L
-            if (declaredLength != null && declaredLength !in 0L..PlainHttpRequest.MAX_BODY.toLong()) return false
+            val maxBuf = if (interceptResponses && !hasBodyRules) MAX_INTERCEPT_BODY.toLong() else PlainHttpRequest.MAX_BODY.toLong()
+            if (declaredLength != null && declaredLength !in 0L..maxBuf) return false
             return true
         }
 
@@ -3167,10 +3170,18 @@ class LocalProxy(private val listener: Listener, spoolDirectory: java.io.File? =
                 }
             }
             if (queueFull) {
-                row.state = ExchangeState.FAILED
+                // Queue is full: pass the response through cleanly instead of killing the page load with 503.
+                row.state = ExchangeState.FORWARDED
+                val outFields = h2ResponseFields(
+                    status,
+                    row.method,
+                    safeFields,
+                    if (noBody) null else modified.body.size.toLong()
+                )
                 changed(row)
-                sendError(stream, 503, "Response interception queue full")
+                sendHeaders(stream.id, status, outFields, noBody || modified.body.isEmpty())
                 onHeadersSent()
+                if (!noBody && modified.body.isNotEmpty()) sendDataChunked(stream.id, modified.body, endStreamAtEnd = true)
                 return
             }
             if (paused == null) {
@@ -4142,10 +4153,11 @@ class LocalProxy(private val listener: Listener, spoolDirectory: java.io.File? =
         val declaredLength = fields.singleOrNull { it.first == "content-length" }?.second?.toLongOrNull()
         val noBody = method.equals("HEAD", true) || status in 100..199 || status == 204 || status == 304
         // The manual editor validates entity length; representation-only lengths must stay on the wire.
+        val maxInterceptBytes = MAX_INTERCEPT_BODY.toLong()
         if (responseMime(header).equals("text/event-stream", true) ||
             (noBody && fields.any { it.first == "content-length" } && declaredLength != 0L) ||
             (!noBody &&
-             (!chunked && (declaredLength == null || declaredLength !in 0..PlainHttpRequest.MAX_BODY.toLong())))) {
+             (!chunked && (declaredLength == null || declaredLength !in 0..maxInterceptBytes)))) {
             relayResponse(remote, header, method, row, out)
             return
         }
@@ -4157,7 +4169,7 @@ class LocalProxy(private val listener: Listener, spoolDirectory: java.io.File? =
                 val entity = ByteArrayOutputStream()
                 remote.soTimeout = 75_000
                 try {
-                    copyChunked(remote.getInputStream(), wire, entity = entity, maxEntity = PlainHttpRequest.MAX_BODY.toLong())
+                    copyChunked(remote.getInputStream(), wire, entity = entity, maxEntity = maxInterceptBytes)
                 } catch (limit: ChunkEntityLimit) {
                     wire.write(limit.line); wire.write(crlf)
                     val replay = java.io.SequenceInputStream(java.io.ByteArrayInputStream(wire.toByteArray()), remote.getInputStream())
@@ -4185,9 +4197,10 @@ class LocalProxy(private val listener: Listener, spoolDirectory: java.io.File? =
         val paused = synchronized(requestQueueLock) {
             if (!running || !interceptResponses || !interceptRules.matches(method, row.target, row.responseMime, response = true)) null else {
                 val response = InterceptedResponse(row, canonical, decisionLock = requestQueueLock, onResolved = ::removePendingResponse)
-                if (!pendingResponses.offer(response)) throw java.io.IOException("Response interception queue full")
-                row.state = ExchangeState.PAUSED
-                response
+                if (pendingResponses.offer(response)) {
+                    row.state = ExchangeState.PAUSED
+                    response
+                } else null
             }
         }
         if (paused == null) {

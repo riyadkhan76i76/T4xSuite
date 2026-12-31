@@ -347,7 +347,7 @@ class UiContracts(unittest.TestCase):
 
     def test_request_queue_uses_fifo_models_and_stable_keys_with_request_only_header_numbers(self):
         render = UI[UI.index('    private fun renderPaused()'):UI.index('    /** Display only: never shorten the capture')]
-        for token in ('val requests = proxy.pending()', 'requests.forEach { request ->',
+        for token in ('val requests = proxy.pending()', 'visibleRequests.forEach { request ->',
                       'val key = "request:${request.exchange.id}"', 'if (key !in pauseCards)',
                       'interceptionCard(request.exchange, request.rawRequest, false, request.queueNumber)',
                       'pauseCards[key] = card', 'rows.addView(card, layout(top = 12))',
@@ -359,7 +359,7 @@ class UiContracts(unittest.TestCase):
         card = UI[UI.index('    private fun interceptionCard('):UI.index('    private fun sendRepeaterRequest()')]
         self.assertIn('val preview = ScrollView(this)', card)
         self.assertIn('else raw, 12, colors().foreground)', card)
-        self.assertIn('setText(if (response) "" else raw)', card)
+        self.assertIn('setText(if (editorsPopulated) raw else "")', card)
         for forbidden in ('sorted', 'reversed', 'addView(card, 0', 'removeAllViews', 'setText(', 'setSelection(', 'requestFocus('):
             self.assertNotIn(forbidden, render)
         header = UI[UI.index('    private fun interceptionCard('):UI.index('        card.addView(text(interceptTargetLabel(')]
@@ -2718,7 +2718,7 @@ class UiContracts(unittest.TestCase):
         self.assertGreaterEqual(filter_ui.count('resetHistoryPage()'), 2)
         self.assertIn('resetHistoryPage(clearCards = true)\n            proxy.clearHistory()', HISTORY)
         self.assertIn('renderPending.compareAndSet(false, true)', UI)
-        self.assertIn('main.postDelayed(renderUpdate, 50L)', UI)
+        self.assertIn('main.postDelayed(renderUpdate, 120L)', UI)
 
     def test_session_saf_actions_use_single_worker_and_never_add_permissions_or_send_requests(self):
         session = HISTORY[HISTORY.index('    private fun chooseSessionDocument('):HISTORY.index('    /** Session-local display predicate')]
@@ -3362,7 +3362,7 @@ class HistoryInspectorTaskContracts(unittest.TestCase):
         self.assertIn('text(interceptTargetLabel(exchange.target), 13', card)
         self.assertIn('maxLines = 2', card)
         self.assertIn('ellipsize = TextUtils.TruncateAt.END', card)
-        self.assertIn('setText(if (response) "" else raw)', card)
+        self.assertIn('setText(if (editorsPopulated) raw else "")', card)
         self.assertIn('takeIf { it != initialEditorText }', card)
         self.assertIn('forward(edited)', card)
         self.assertNotIn('exchange.target =', card)
