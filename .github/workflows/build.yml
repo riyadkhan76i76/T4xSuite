@@ -78,6 +78,7 @@ jobs:
         with:
           name: T4xSuite-APK
           path: T4xSuite/build/T4xSuite.apk
+          if-no-files-found: error
 
   build-web:
     name: Build Web Workbench
