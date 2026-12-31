@@ -20552,6 +20552,12 @@
 
     function startPerfObserverInternal() {
       try {
+        if (WIN.__TT_APP_DATA_ONLY__) {
+          if (perfObserver) { try { perfObserver.disconnect(); } catch {} perfObserver = null; }
+          perfObserverActive = false;
+          saveBgCfg();
+          return;
+        }
         if (perfObserver) { try { perfObserver.disconnect(); } catch {} perfObserver = null; }
         if (typeof PerformanceObserver === 'undefined') {
           perfObserverActive = false;
@@ -26553,7 +26559,7 @@
     } catch {}
     const postCaptureEnrich = () => {
       try {
-        const shouldInspectApi = isRealWs || (isRealApi && !/^(\d+\s+)?GET\s+/i.test(rawText.slice(0, 64)));
+        const shouldInspectApi = isRealWs || Boolean(gInfo && gInfo.fromAppProxy) || (isRealApi && !/^(\d+\s+)?GET\s+/i.test(rawText.slice(0, 64)));
         if (!(inspFromGate && inspFromGate.reasons) && shouldInspectApi) {
           const inspRes = inspectTextPayload(rawText);
           item.reasons = inspRes.reasons || [];
@@ -34621,7 +34627,7 @@
 
   // --- 3. Resource Timing, RTF Hooks & Throttled DOM / CSS / Shadow / SMS Observer ---
   const rtfCleanupFns = [];
-  if (typeof PerformanceObserver === 'function') {
+  if (!WIN.__TT_APP_DATA_ONLY__ && typeof PerformanceObserver === 'function') {
     try {
       const tagResourceObs = new PerformanceObserver((list) => {
         if (userClosed || CFG.listenRTF === false) return;
@@ -35499,11 +35505,11 @@
         }
         if (!androidCtrl._histSeen) androidCtrl._histSeen = new Set();
         const seen = androidCtrl._histSeen;
-        const limit = Math.min(batch.length, 24);
+        const limit = Math.min(batch.length, 36);
         const startHits = typeof triggerCount === 'number' ? triggerCount : 0;
         let processed = 0;
         let matchedCount = 0;
-        let anySeedAdded = false;
+        let anyAdded = false;
         for (let i = 0; i < limit; i++) {
           const entry = batch[i];
           if (!entry || typeof entry !== 'object') continue;
@@ -35511,42 +35517,68 @@
           if (key) {
             if (seen.has(key)) continue;
             seen.add(key);
-            if (seen.size > 1500) {
+            if (seen.size > 2000) {
               const firstKey = seen.values().next().value;
               if (firstKey !== undefined) seen.delete(firstKey);
             }
           }
           const rawStr = String(entry.text || '').trim();
           if (!rawStr) continue;
-          const rawText = rawStr.length > 12000 ? rawStr.slice(0, 12000) : rawStr;
-          const src = (entry.src === 'WS-IN' || entry.src === 'SSE' || entry.src === 'API-RES') ? entry.src : 'API-RES';
-          const kind = String(entry.kind || (src === 'WS-IN' ? 'WS' : (src === 'SSE' ? 'SSE' : 'HTTP'))).slice(0, 12);
+          const rawText = rawStr.length > 16000 ? rawStr.slice(0, 16000) : rawStr;
+          const src = (entry.src === 'WS-IN' || entry.src === 'WS-OUT' || entry.src === 'SSE' || entry.src === 'API-RES') ? entry.src : 'API-RES';
+          const kind = String(entry.kind || ((src === 'WS-IN' || src === 'WS-OUT') ? 'WS' : (src === 'SSE' ? 'SSE' : 'HTTP'))).slice(0, 12);
+          const nowTs = Date.now();
+          const hasReqable = Boolean(entry.url || entry.method || (typeof entry.status === 'number' && entry.status > 0));
+          const reqableMeta = hasReqable ? {
+            transport: String(entry.transport || kind || 'HTTP').toLowerCase(),
+            method: String(entry.method || (src.startsWith('WS') ? 'WS' : 'GET')).toUpperCase(),
+            url: String(entry.url || ''),
+            status: (typeof entry.status === 'number' && entry.status > 0) ? entry.status : undefined,
+            durationMs: (typeof entry.durationMs === 'number' && entry.durationMs >= 0) ? Math.round(entry.durationMs) : undefined,
+            reqHeaders: (entry.reqHeaders && typeof entry.reqHeaders === 'object') ? entry.reqHeaders : null,
+            resHeaders: (entry.resHeaders && typeof entry.resHeaders === 'object') ? entry.resHeaders : null,
+            reqBody: entry.reqBody ? String(entry.reqBody) : '',
+            sizeBytes: (typeof entry.sizeBytes === 'number' && entry.sizeBytes > 0) ? entry.sizeBytes : rawText.length,
+            reqTs: nowTs,
+            resTs: nowTs,
+            firstToTool: true,
+            fromAppProxy: true
+          } : undefined;
+          if (reqableMeta && entry.contentType && (!reqableMeta.resHeaders || (!reqableMeta.resHeaders['content-type'] && !reqableMeta.resHeaders['Content-Type']))) {
+            reqableMeta.resHeaders = Object.assign({}, reqableMeta.resHeaders || {}, { 'content-type': String(entry.contentType) });
+          }
           processed += 1;
-          if (entry.allowClick === false) {
-            // Seed existing History rows for tag discovery & match display only (never click stale traffic).
-            const hitTag = (typeof matchPayload === 'function') ? matchPayload(rawText) : null;
+          anyAdded = true;
+          if (entry.allowClick === false || src === 'WS-OUT') {
+            // Seed existing History rows or outgoing WS frames for tag discovery & display only (never self-click).
+            const hitTag = (src !== 'WS-OUT' && typeof matchPayload === 'function') ? matchPayload(rawText) : null;
             if (hitTag !== null) matchedCount += 1;
-            const nowTs = Date.now();
-            const tStr = (typeof fmtTimeMs === 'function') ? fmtTimeMs(new Date(nowTs)) : '';
+            const inspRes = (typeof inspectTextPayload === 'function') ? (inspectTextPayload(rawText) || {}) : {};
+            const isApiSeed = src === 'API-RES';
+            const jScan = (isApiSeed && typeof extractApiJsonTagsSummary === 'function') ? extractApiJsonTagsSummary(src, rawText) : null;
+            const tStr = entry.time ? String(entry.time) : ((typeof fmtTimeMs === 'function') ? fmtTimeMs(new Date(nowTs)) : '');
             const seedItem = {
               uid: 'HIST:' + (key || (nowTs + ':' + i)),
               frameId: FRAME_ID,
+              captureSeq: isApiSeed ? (++apiCapSeq) : undefined,
               src,
               kind,
-              direction: (typeof srcToDirection === 'function') ? srcToDirection(src) : 'IN',
+              direction: String(entry.direction || ((typeof srcToDirection === 'function') ? srcToDirection(src) : (src === 'WS-OUT' ? 'OUT' : 'IN'))),
               outcomeKind: '',
-              reasons: [],
-              inspectorMatched: false,
+              reasons: Array.isArray(inspRes.reasons) ? inspRes.reasons : [],
+              inspectorMatched: Boolean(inspRes.matched),
+              reqable: reqableMeta,
+              firstToTool: true,
               text: rawText,
-              truncated: rawStr.length > 12000,
-              origTextLen: rawStr.length > 12000 ? rawStr.length : 0,
+              truncated: rawStr.length > 16000,
+              origTextLen: rawStr.length > 16000 ? rawStr.length : 0,
               pretty: null,
               matched: hitTag !== null,
               matchedTag: hitTag || '',
               turboClicked: false,
               passiveOnly: true,
-              hasJson: false,
-              jsonTags: [],
+              hasJson: Boolean(jScan && jScan.hasJson),
+              jsonTags: (jScan && Array.isArray(jScan.jsonTags)) ? jScan.jsonTags : [],
               time: tStr,
               monoMs: Number(performance.now().toFixed(2)),
               eventTs: nowTs,
@@ -35555,10 +35587,13 @@
               relayAttempt: 0
             };
             try { if (typeof pushPreservedLogs === 'function') pushPreservedLogs(seedItem); } catch {}
-            if (src === 'API-RES') {
+            if (isApiSeed) {
+              totalApiCount += 1;
               apiLogs.unshift(seedItem);
               if (apiLogs.length > 2000) apiLogs.length = 2000;
+              try { if (typeof trackHudApiRecord === 'function') trackHudApiRecord(seedItem, false); } catch {}
             } else {
+              totalWsCount += 1;
               wsLogs.unshift(seedItem);
               if (wsLogs.length > 500) wsLogs.length = 500;
             }
@@ -35573,19 +35608,18 @@
               }
             } catch {}
             try {
-              if (typeof observeRacePacket === 'function') observeRacePacket(src, kind, rawText, performance.now(), tStr, null);
+              if (typeof observeRacePacket === 'function') observeRacePacket(src, kind, rawText, performance.now(), tStr, { fromAppProxy: true, reqable: reqableMeta });
             } catch {}
-            anySeedAdded = true;
           } else {
-            // Live History exchange or WS/SSE delta: discover tags + match current txt + fire click when armed.
+            // Live HTTPS response or WS-IN / SSE frame from main app: discover tags + match current txt + fire click when armed.
             try {
               if (typeof handleDecoded === 'function') {
-                handleDecoded(src, kind, rawText, null, null);
+                handleDecoded(src, kind, rawText, null, { fromAppProxy: true, reqable: reqableMeta });
               }
             } catch {}
           }
         }
-        if (anySeedAdded && !hudHidden && typeof scheduleRenderLogs === 'function') {
+        if (anyAdded && !hudHidden && typeof scheduleRenderLogs === 'function') {
           try { scheduleRenderLogs(); } catch {}
         }
         const clicked = Math.max(0, (typeof triggerCount === 'number' ? triggerCount : 0) - startHits);
