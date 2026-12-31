@@ -1065,6 +1065,10 @@ class ProxyActivity : Activity(), LocalProxy.Listener {
                 handler.cancel()
                 if (browserDataReset != null) return
                 if (browserFireReset || browserEmptyPage) return
+                val mainHost = view?.url?.let { runCatching { android.net.Uri.parse(it).host }.getOrNull() }?.lowercase()
+                val errHost = error.url?.let { runCatching { android.net.Uri.parse(it).host }.getOrNull() }?.lowercase()
+                val isMainFrameError = mainHost.isNullOrBlank() || errHost.isNullOrBlank() || errHost == mainHost
+                if (!isMainFrameError) return
                 browserStatus?.setTextColor(p.error)
                 browserStatus?.text = "TLS certificate rejected. Install your exported CA for inspection, or check the site's certificate."
                 browserStatus?.visibility = View.VISIBLE

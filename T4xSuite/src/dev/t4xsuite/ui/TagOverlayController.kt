@@ -537,6 +537,8 @@ class TagOverlayController(
     private fun isNoiseHistoryRow(row: ProxyExchange): Boolean {
         val target = row.target
         if (target.isBlank()) return true
+        // Never skip WebSocket/SSE/stream rows regardless of URL or host pattern.
+        if (isStreamRow(row)) return false
         val mime = row.responseMime.lowercase()
         if (mime.startsWith("image/") || mime.startsWith("font/") || mime.startsWith("audio/") ||
             mime.startsWith("video/") || mime.contains("text/css")
@@ -557,12 +559,18 @@ class TagOverlayController(
             return true
         }
         val limit = minOf(bytes.size, 64)
+        var printable = 0
         for (i in 0 until limit) {
             val b = bytes[i].toInt() and 0xFF
-            if (b == 32 || b == 9 || b == 10 || b == 13) continue
-            return b == '{'.code || b == '['.code || b == '<'.code
+            if (b == 0) return false
+            if (b == 32 || b == 9 || b == 10 || b == 13) {
+                printable++
+                continue
+            }
+            if (b == '{'.code || b == '['.code || b == '<'.code) return true
+            if (b in 0x20..0x7E || b >= 0xC0) printable++
         }
-        return false
+        return limit > 0 && (printable * 10 >= limit * 8)
     }
 
     private fun decodeBodyPrefix(headers: String, bytes: ByteArray): ByteArray {
@@ -879,6 +887,7 @@ class TagOverlayController(
                 if (rows.isEmpty()) return@execute
 
                 val batch = ArrayList<HistoryPayloadItem>(HISTORY_LIVE_MAX_ITEMS)
+                var hasBacklog = false
                 // ExchangeHistory.snapshot() is already newest-first; scan only a bounded head window.
                 val window = if (rows.size > HISTORY_SCAN_WINDOW) rows.subList(0, HISTORY_SCAN_WINDOW) else rows
                 synchronized(dispatchStates) {
@@ -923,7 +932,10 @@ class TagOverlayController(
                                 }
                                 continue
                             }
-                            if (batch.size >= HISTORY_LIVE_MAX_ITEMS) break
+                            if (batch.size >= HISTORY_LIVE_MAX_ITEMS) {
+                                if (streamChanged || (!st.respSent && completed)) hasBacklog = true
+                                continue
+                            }
                             if (streamChanged) {
                                 val delta = extractStreamDelta(st, stream)
                                 st.streamLen = stream.length
@@ -937,21 +949,26 @@ class TagOverlayController(
                                 )
                                 batch.addAll(items)
                             }
-                            if (!st.respSent && completed && batch.size < HISTORY_LIVE_MAX_ITEMS) {
-                                st.respSent = true
-                                // Avoid re-emitting a giant raw stream blob as HTTP when frames are already dispatched.
-                                val isLiveWs = isStreamRow(row) && stream.isNotEmpty()
-                                val item = if (isLiveWs) {
-                                    buildHttpItem(row, "wsopen:${row.id}", allowClick = false)
+                            if (!st.respSent && completed) {
+                                if (batch.size < HISTORY_LIVE_MAX_ITEMS) {
+                                    st.respSent = true
+                                    // Avoid re-emitting a giant raw stream blob as HTTP when frames are already dispatched.
+                                    val isLiveWs = isStreamRow(row) && stream.isNotEmpty()
+                                    val item = if (isLiveWs) {
+                                        buildHttpItem(row, "wsopen:${row.id}", allowClick = false)
+                                    } else {
+                                        buildHttpItem(row, "id:${row.id}:${row.status}", allowClick = true)
+                                    }
+                                    if (item != null) batch.add(item)
                                 } else {
-                                    buildHttpItem(row, "id:${row.id}:${row.status}", allowClick = true)
+                                    hasBacklog = true
                                 }
-                                if (item != null) batch.add(item)
                             }
                         }
                         lastSeenHistoryId = maxId
                     }
                 }
+                if (hasBacklog) historyRescanPending = true
 
                 if (batch.isEmpty() || disposed) return@execute
                 val js = buildString(2048) {
