@@ -372,12 +372,15 @@ function loadSavedTags(): TagRule[] {
 }
 
 function buildExchangeHaystack(ex: TrafficExchange): string {
+  const MAX_SCAN_CHARS = 12_000;
   const reqHeaders = ex.requestHeaders.map((h) => `${h.name}: ${h.value}`).join('\n');
   const respHeaders = ex.responseHeaders.map((h) => `${h.name}: ${h.value}`).join('\n');
-  const decodedReq = ex.requestBody ? tryDecodeStringExtras(ex.requestBody).text : '';
-  const decodedResp = ex.responseBody ? tryDecodeStringExtras(ex.responseBody).text : '';
-  const reqPart = decodedReq && decodedReq !== ex.requestBody ? `${ex.requestBody}\n${decodedReq}` : ex.requestBody;
-  const respPart = decodedResp && decodedResp !== ex.responseBody ? `${ex.responseBody}\n${decodedResp}` : ex.responseBody;
+  const reqRaw = ex.requestBody.length > MAX_SCAN_CHARS ? ex.requestBody.slice(0, MAX_SCAN_CHARS) : ex.requestBody;
+  const respRaw = ex.responseBody.length > MAX_SCAN_CHARS ? ex.responseBody.slice(0, MAX_SCAN_CHARS) : ex.responseBody;
+  const decodedReq = reqRaw ? tryDecodeStringExtras(reqRaw).text : '';
+  const decodedResp = respRaw ? tryDecodeStringExtras(respRaw).text : '';
+  const reqPart = decodedReq && decodedReq !== reqRaw ? `${reqRaw}\n${decodedReq}` : reqRaw;
+  const respPart = decodedResp && decodedResp !== respRaw ? `${respRaw}\n${decodedResp}` : respRaw;
   return `${ex.method} ${ex.url}\n${ex.mimeType}\n${ex.status}\n${reqHeaders}\n${reqPart}\n${respHeaders}\n${respPart}`;
 }
 
@@ -1010,20 +1013,32 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
     const tagCountMap = new Map<string, number>();
     let taggedExchangeCount = 0;
 
+    const compiledPairs: Array<{ tag: TagRule; compiled: CompiledRule }> = [];
     for (const tag of tags) {
       tagCountMap.set(tag.id, 0);
+      if (tag.enabled && tag.pattern.trim()) {
+        compiledPairs.push({
+          tag,
+          compiled: compileTagEntry(tag.id, tag.label, tag.pattern, tag.mode, tag.caseSensitive),
+        });
+      }
     }
 
-    for (const ex of exchanges) {
+    if (compiledPairs.length === 0 || exchanges.length === 0) {
+      return { exchangeTagMap, tagCountMap, taggedExchangeCount };
+    }
+
+    const scanLimit = open ? Math.min(exchanges.length, 2000) : Math.min(exchanges.length, 500);
+    for (let i = 0; i < scanLimit; i++) {
+      const ex = exchanges[i];
       const hay = buildExchangeHaystack(ex);
       const ctx = buildPayloadMatchContext(hay);
       const matched: TagRule[] = [];
-      for (const tag of tags) {
-        if (!tag.enabled || !tag.pattern.trim()) continue;
-        const compiled = compileTagEntry(tag.id, tag.label, tag.pattern, tag.mode, tag.caseSensitive);
-        if (testCompiledTagEntry(compiled, ctx)) {
-          matched.push(tag);
-          tagCountMap.set(tag.id, (tagCountMap.get(tag.id) || 0) + 1);
+      for (let j = 0; j < compiledPairs.length; j++) {
+        const pair = compiledPairs[j];
+        if (testCompiledTagEntry(pair.compiled, ctx)) {
+          matched.push(pair.tag);
+          tagCountMap.set(pair.tag.id, (tagCountMap.get(pair.tag.id) || 0) + 1);
         }
       }
       exchangeTagMap.set(ex.id, matched);
@@ -1031,7 +1046,7 @@ export function TagOverlay({ exchanges, onSendToRepeater }: TagOverlayProps) {
     }
 
     return { exchangeTagMap, tagCountMap, taggedExchangeCount };
-  }, [exchanges, tags]);
+  }, [exchanges, open, tags]);
 
   // Auto-suggest candidate tags from captured hosts, paths, and JSON keys
   const suggestions = useMemo(() => {

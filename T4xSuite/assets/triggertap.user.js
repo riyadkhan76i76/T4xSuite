@@ -35731,6 +35731,109 @@
         return true;
       } catch { return false; }
     },
+    ingestHistory: function (batch) {
+      try {
+        if (!Array.isArray(batch) || batch.length === 0) return { ok: true, processed: 0, matched: 0, clicked: 0 };
+        if (typeof elTags !== 'undefined' && elTags && elTags.value !== CFG.tags) {
+          CFG.tags = elTags.value;
+        }
+        if (!androidCtrl._histSeen) androidCtrl._histSeen = new Set();
+        const seen = androidCtrl._histSeen;
+        const limit = Math.min(batch.length, 24);
+        const startHits = typeof triggerCount === 'number' ? triggerCount : 0;
+        let processed = 0;
+        let matchedCount = 0;
+        let anySeedAdded = false;
+        for (let i = 0; i < limit; i++) {
+          const entry = batch[i];
+          if (!entry || typeof entry !== 'object') continue;
+          const key = String(entry.key || entry.id || '');
+          if (key) {
+            if (seen.has(key)) continue;
+            seen.add(key);
+            if (seen.size > 1500) {
+              const firstKey = seen.values().next().value;
+              if (firstKey !== undefined) seen.delete(firstKey);
+            }
+          }
+          const rawStr = String(entry.text || '').trim();
+          if (!rawStr) continue;
+          const rawText = rawStr.length > 12000 ? rawStr.slice(0, 12000) : rawStr;
+          const src = (entry.src === 'WS-IN' || entry.src === 'SSE' || entry.src === 'API-RES') ? entry.src : 'API-RES';
+          const kind = String(entry.kind || (src === 'WS-IN' ? 'WS' : (src === 'SSE' ? 'SSE' : 'HTTP'))).slice(0, 12);
+          processed += 1;
+          if (entry.allowClick === false) {
+            // Seed existing History rows for tag discovery & match display only (never click stale traffic).
+            const hitTag = (typeof matchPayload === 'function') ? matchPayload(rawText) : null;
+            if (hitTag !== null) matchedCount += 1;
+            const nowTs = Date.now();
+            const tStr = (typeof fmtTimeMs === 'function') ? fmtTimeMs(new Date(nowTs)) : '';
+            const seedItem = {
+              uid: 'HIST:' + (key || (nowTs + ':' + i)),
+              frameId: FRAME_ID,
+              src,
+              kind,
+              direction: (typeof srcToDirection === 'function') ? srcToDirection(src) : 'IN',
+              outcomeKind: '',
+              reasons: [],
+              inspectorMatched: false,
+              text: rawText,
+              truncated: rawStr.length > 12000,
+              origTextLen: rawStr.length > 12000 ? rawStr.length : 0,
+              pretty: null,
+              matched: hitTag !== null,
+              matchedTag: hitTag || '',
+              turboClicked: false,
+              passiveOnly: true,
+              hasJson: false,
+              jsonTags: [],
+              time: tStr,
+              monoMs: Number(performance.now().toFixed(2)),
+              eventTs: nowTs,
+              captureTs: nowTs,
+              relayTs: 0,
+              relayAttempt: 0
+            };
+            try { if (typeof pushPreservedLogs === 'function') pushPreservedLogs(seedItem); } catch {}
+            if (src === 'API-RES') {
+              apiLogs.unshift(seedItem);
+              if (apiLogs.length > 2000) apiLogs.length = 2000;
+            } else {
+              wsLogs.unshift(seedItem);
+              if (wsLogs.length > 500) wsLogs.length = 500;
+            }
+            try {
+              if (typeof ttSuperAceEngine !== 'undefined' && ttSuperAceEngine && typeof ttSuperAceEngine.ingest === 'function') {
+                ttSuperAceEngine.ingest(seedItem, { decodedText: rawText, truncated: seedItem.truncated, origTextLen: seedItem.origTextLen || 0 });
+              }
+            } catch {}
+            try {
+              if (typeof ttUarwieEngine !== 'undefined' && ttUarwieEngine && typeof ttUarwieEngine.ingest === 'function') {
+                ttUarwieEngine.ingest(seedItem, { decodedText: rawText, truncated: seedItem.truncated, origTextLen: seedItem.origTextLen || 0, kind, src });
+              }
+            } catch {}
+            try {
+              if (typeof observeRacePacket === 'function') observeRacePacket(src, kind, rawText, performance.now(), tStr, null);
+            } catch {}
+            anySeedAdded = true;
+          } else {
+            // Live History exchange or WS/SSE delta: discover tags + match current txt + fire click when armed.
+            try {
+              if (typeof handleDecoded === 'function') {
+                handleDecoded(src, kind, rawText, null, null);
+              }
+            } catch {}
+          }
+        }
+        if (anySeedAdded && !hudHidden && typeof scheduleRenderLogs === 'function') {
+          try { scheduleRenderLogs(); } catch {}
+        }
+        const clicked = Math.max(0, (typeof triggerCount === 'number' ? triggerCount : 0) - startHits);
+        return { ok: true, processed, matched: matchedCount, clicked };
+      } catch {
+        return { ok: false, processed: 0, matched: 0, clicked: 0 };
+      }
+    },
     version: '7.2.3',
   };
   WIN.__TT_ANDROID_CTRL__ = androidCtrl;

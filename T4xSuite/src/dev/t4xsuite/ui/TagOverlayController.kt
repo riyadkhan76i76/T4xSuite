@@ -57,6 +57,16 @@ class TagOverlayController(
             "(function(){var c=window.__TT_ANDROID_CTRL__;return (c&&typeof c.toggleHud==='function')?c.toggleHud():'missing';})();"
         private const val HIDE_HUD_JS =
             "(function(){var c=window.__TT_ANDROID_CTRL__;if(c&&typeof c.hideHud==='function'){return Boolean(c.hideHud());}return false;})();"
+        private const val HISTORY_SYNC_DEBOUNCE_MS = 140L
+        private const val HISTORY_DISPATCH_TIMEOUT_MS = 1500L
+        private const val HISTORY_SEED_MAX_ITEMS = 18
+        private const val HISTORY_LIVE_MAX_ITEMS = 16
+        private const val HISTORY_MAX_BODY_BYTES = 8192
+        private const val HISTORY_MAX_REQ_CHARS = 2048
+        private const val HISTORY_MAX_STREAM_CHARS = 6000
+        private const val HISTORY_MAX_TRACKED_STREAMS = 128
+        private val STATIC_ASSET_REGEX = Regex("\\.(png|jpe?g|gif|webp|svg|ico|woff2?|ttf|otf|css|map|mp3|mp4|webm|ogg|wav)(\\?|$)", RegexOption.IGNORE_CASE)
+        private val NOISE_HOST_REGEX = Regex("(doubleclick|googlesyndication|googletagmanager|google-analytics|facebook\\.net|recaptcha|hcaptcha|cloudflareinsights|hotjar|clarity\\.ms|taboola|outbrain|adservice|sentry\\.io|autofill\\.googleapis\\.com)", RegexOption.IGNORE_CASE)
     }
 
     private val activityRef = WeakReference(activity)
@@ -93,6 +103,33 @@ class TagOverlayController(
     private var pendingFallbackInject = false
     private var fallbackInjectInFlight = false
     private var lastFallbackUrl: String? = null
+
+    @Volatile
+    private var historySeeded = false
+
+    @Volatile
+    private var lastSeenHistoryId = 0L
+
+    @Volatile
+    private var historyDispatchInFlight = false
+
+    @Volatile
+    private var historyScanScheduled = false
+
+    @Volatile
+    private var historyRescanPending = false
+
+    private val streamLogLengths = object : LinkedHashMap<Long, Int>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, Int>?): Boolean =
+            size > HISTORY_MAX_TRACKED_STREAMS
+    }
+    private val historySyncRunnable = Runnable {
+        historyScanScheduled = false
+        runHistoryScanAsync()
+    }
+    private val historyDispatchTimeoutRunnable = Runnable {
+        historyDispatchInFlight = false
+    }
 
     init {
         buildOverlay(activity)
@@ -339,6 +376,7 @@ class TagOverlayController(
         val http = isHttpUrl(url)
         updateActiveIndicator(http)
         hudOpenedByUser = false
+        historySeeded = false
         if (!http) {
             lastFallbackUrl = null
             return
@@ -404,6 +442,9 @@ class TagOverlayController(
                         )
                     }
                 }
+                if (!disposed && scriptActivated) {
+                    scheduleHistorySync(immediate = true)
+                }
             }
         }.onFailure {
             fallbackInjectInFlight = false
@@ -449,7 +490,250 @@ class TagOverlayController(
     }
 
     fun onExchangesUpdated() {
-        // TriggerTap v7.2.3 captures traffic directly inside WebView via its own hooks.
+        if (disposed || !scriptActivated) return
+        scheduleHistorySync(immediate = false)
+    }
+
+    private fun scheduleHistorySync(immediate: Boolean) {
+        if (disposed || !scriptActivated) return
+        if (historyDispatchInFlight) {
+            historyRescanPending = true
+            return
+        }
+        if (historyScanScheduled) {
+            if (immediate) {
+                mainHandler.removeCallbacks(historySyncRunnable)
+                mainHandler.post(historySyncRunnable)
+            }
+            return
+        }
+        historyScanScheduled = true
+        mainHandler.removeCallbacks(historySyncRunnable)
+        mainHandler.postDelayed(historySyncRunnable, if (immediate) 0L else HISTORY_SYNC_DEBOUNCE_MS)
+    }
+
+    private fun isNoiseHistoryRow(row: ProxyExchange): Boolean {
+        val target = row.target
+        if (target.isBlank()) return true
+        val mime = row.responseMime.lowercase()
+        if (mime.startsWith("image/") || mime.startsWith("font/") || mime.startsWith("audio/") ||
+            mime.startsWith("video/") || mime.contains("text/css")
+        ) {
+            return true
+        }
+        if (STATIC_ASSET_REGEX.containsMatchIn(target)) return true
+        if (NOISE_HOST_REGEX.containsMatchIn(target)) return true
+        return false
+    }
+
+    private fun looksTextualBody(mime: String, bytes: ByteArray): Boolean {
+        if (bytes.isEmpty()) return false
+        val m = mime.lowercase()
+        if (m.contains("json") || m.contains("text") || m.contains("xml") || m.contains("javascript") ||
+            m.contains("event-stream") || m.contains("grpc") || m.contains("x-www-form-urlencoded")
+        ) {
+            return true
+        }
+        val limit = minOf(bytes.size, 64)
+        for (i in 0 until limit) {
+            val b = bytes[i].toInt() and 0xFF
+            if (b == 32 || b == 9 || b == 10 || b == 13) continue
+            return b == '{'.code || b == '['.code || b == '<'.code
+        }
+        return false
+    }
+
+    private fun extractRowPayload(row: ProxyExchange, streamDeltaOnly: String?): String {
+        val sb = StringBuilder(512)
+        if (!streamDeltaOnly.isNullOrBlank()) {
+            val clipped = if (streamDeltaOnly.length > HISTORY_MAX_STREAM_CHARS) {
+                streamDeltaOnly.substring(streamDeltaOnly.length - HISTORY_MAX_STREAM_CHARS)
+            } else {
+                streamDeltaOnly
+            }
+            sb.append(clipped)
+            return sb.toString()
+        }
+        sb.append(row.status).append(' ').append(row.method).append(' ').append(row.target)
+        val reqBody = row.request.substringAfter("\r\n\r\n", "")
+        if (reqBody.isNotBlank()) {
+            sb.append('\n')
+            if (reqBody.length > HISTORY_MAX_REQ_CHARS) {
+                sb.append(reqBody, 0, HISTORY_MAX_REQ_CHARS)
+            } else {
+                sb.append(reqBody)
+            }
+        }
+        val bodyBytes = row.responseBody
+        if (bodyBytes.isNotEmpty() && looksTextualBody(row.responseMime, bodyBytes)) {
+            val count = minOf(bodyBytes.size, HISTORY_MAX_BODY_BYTES)
+            val decoded = runCatching { String(bodyBytes, 0, count, Charsets.UTF_8) }.getOrNull()
+            if (!decoded.isNullOrBlank()) {
+                sb.append('\n').append(decoded)
+            }
+        }
+        val stream = row.streamLog
+        if (stream.isNotBlank()) {
+            sb.append('\n')
+            if (stream.length > HISTORY_MAX_STREAM_CHARS) {
+                sb.append(stream, stream.length - HISTORY_MAX_STREAM_CHARS, stream.length)
+            } else {
+                sb.append(stream)
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun resolveHistorySource(row: ProxyExchange): Pair<String, String> {
+        val proto = row.protocol.uppercase()
+        val mime = row.responseMime.lowercase()
+        return when {
+            proto.contains("WS") || proto.contains("WEBSOCKET") || mime.contains("websocket") -> "WS-IN" to "WS"
+            proto.contains("SSE") || mime.contains("event-stream") -> "SSE" to "SSE"
+            proto.contains("GRPC") || mime.contains("grpc") -> "API-RES" to "GRPC"
+            else -> "API-RES" to "HTTP"
+        }
+    }
+
+    private fun appendJsonString(out: StringBuilder, value: String) {
+        out.append('"')
+        for (i in value.indices) {
+            val c = value[i]
+            when {
+                c == '"' -> out.append("\\\"")
+                c == '\\' -> out.append("\\\\")
+                c == '\b' -> out.append("\\b")
+                c == '\u000C' -> out.append("\\f")
+                c == '\n' -> out.append("\\n")
+                c == '\r' -> out.append("\\r")
+                c == '\t' -> out.append("\\t")
+                c == '\u2028' -> out.append("\\u2028")
+                c == '\u2029' -> out.append("\\u2029")
+                c.code < 0x20 -> out.append(String.format(java.util.Locale.ROOT, "\\u%04x", c.code))
+                else -> out.append(c)
+            }
+        }
+        out.append('"')
+    }
+
+    private data class HistoryPayloadItem(
+        val key: String,
+        val src: String,
+        val kind: String,
+        val text: String,
+        val allowClick: Boolean,
+    )
+
+    private fun runHistoryScanAsync() {
+        if (disposed || !scriptActivated || historyDispatchInFlight) return
+        val act = activityRef.get()
+        if (act == null || act.isFinishing || act.isDestroyed) return
+        runCatching {
+            ioExecutor.execute {
+                if (disposed || !scriptActivated) return@execute
+                val rows = runCatching { historyProvider() }.getOrNull() ?: return@execute
+                if (rows.isEmpty()) return@execute
+
+                val batch = ArrayList<HistoryPayloadItem>(HISTORY_SEED_MAX_ITEMS)
+                synchronized(streamLogLengths) {
+                    if (!historySeeded) {
+                        var maxId = lastSeenHistoryId
+                        val recent = rows.sortedByDescending { it.id }
+                        for (row in recent) {
+                            if (row.id > maxId) maxId = row.id
+                            if (row.streamLog.isNotEmpty()) {
+                                streamLogLengths[row.id] = row.streamLog.length
+                            }
+                            if (batch.size < HISTORY_SEED_MAX_ITEMS && !isNoiseHistoryRow(row)) {
+                                val (src, kind) = resolveHistorySource(row)
+                                val payload = extractRowPayload(row, null)
+                                if (payload.isNotBlank()) {
+                                    batch.add(HistoryPayloadItem("id:${row.id}", src, kind, payload, allowClick = false))
+                                }
+                            }
+                        }
+                        lastSeenHistoryId = maxId
+                        historySeeded = true
+                    } else {
+                        var maxId = lastSeenHistoryId
+                        val candidates = rows.filter { row ->
+                            if (row.id > lastSeenHistoryId) return@filter true
+                            val prevLen = streamLogLengths[row.id] ?: -1
+                            row.streamLog.isNotEmpty() && prevLen >= 0 && row.streamLog.length > prevLen
+                        }.sortedBy { it.id }
+
+                        for (row in candidates) {
+                            if (row.id > maxId) maxId = row.id
+                            if (isNoiseHistoryRow(row)) {
+                                if (row.streamLog.isNotEmpty()) streamLogLengths[row.id] = row.streamLog.length
+                                continue
+                            }
+                            if (batch.size >= HISTORY_LIVE_MAX_ITEMS) break
+                            val prevLen = streamLogLengths[row.id] ?: -1
+                            val isDelta = row.id <= lastSeenHistoryId && prevLen >= 0 && row.streamLog.length > prevLen
+                            val deltaText = if (isDelta) row.streamLog.substring(prevLen) else null
+                            if (row.streamLog.isNotEmpty()) streamLogLengths[row.id] = row.streamLog.length
+                            val (src, kind) = resolveHistorySource(row)
+                            val payload = extractRowPayload(row, deltaText)
+                            if (payload.isNotBlank()) {
+                                val key = if (isDelta) "st:${row.id}:${row.streamLog.length}" else "id:${row.id}"
+                                batch.add(HistoryPayloadItem(key, src, kind, payload, allowClick = true))
+                            }
+                        }
+                        lastSeenHistoryId = maxId
+                    }
+                }
+
+                if (batch.isEmpty() || disposed) return@execute
+                val js = buildString(1024) {
+                    append("(function(){var c=window.__TT_ANDROID_CTRL__;if(!c||typeof c.ingestHistory!=='function')return 0;return c.ingestHistory([")
+                    for (i in batch.indices) {
+                        if (i > 0) append(',')
+                        val it = batch[i]
+                        append("{\"key\":")
+                        appendJsonString(this, it.key)
+                        append(",\"src\":")
+                        appendJsonString(this, it.src)
+                        append(",\"kind\":")
+                        appendJsonString(this, it.kind)
+                        append(",\"text\":")
+                        appendJsonString(this, it.text)
+                        append(",\"allowClick\":")
+                        append(if (it.allowClick) "true" else "false")
+                        append('}')
+                    }
+                    append("]);})();")
+                }
+
+                mainHandler.post {
+                    if (disposed || !scriptActivated) return@post
+                    val host = activityRef.get()
+                    val wv = webViewRef?.get()
+                    if (host == null || host.isFinishing || host.isDestroyed || wv == null || !isHttpUrl(wv.url)) return@post
+                    if (historyDispatchInFlight) {
+                        historyRescanPending = true
+                        return@post
+                    }
+                    historyDispatchInFlight = true
+                    mainHandler.removeCallbacks(historyDispatchTimeoutRunnable)
+                    mainHandler.postDelayed(historyDispatchTimeoutRunnable, HISTORY_DISPATCH_TIMEOUT_MS)
+                    runCatching {
+                        wv.evaluateJavascript(js) {
+                            historyDispatchInFlight = false
+                            mainHandler.removeCallbacks(historyDispatchTimeoutRunnable)
+                            if (historyRescanPending && !disposed && scriptActivated) {
+                                historyRescanPending = false
+                                scheduleHistorySync(immediate = false)
+                            }
+                        }
+                    }.onFailure {
+                        historyDispatchInFlight = false
+                        mainHandler.removeCallbacks(historyDispatchTimeoutRunnable)
+                        historyRescanPending = false
+                    }
+                }
+            }
+        }
     }
 
     fun handleBack(): Boolean {
@@ -470,6 +754,11 @@ class TagOverlayController(
 
     fun detachUi() {
         disposed = true
+        historyScanScheduled = false
+        historyDispatchInFlight = false
+        historyRescanPending = false
+        historySeeded = false
+        synchronized(streamLogLengths) { streamLogLengths.clear() }
         mainHandler.removeCallbacksAndMessages(null)
         runCatching { docStartHandler?.remove() }
         docStartHandler = null
@@ -482,6 +771,6 @@ class TagOverlayController(
         badgeView = null
         badgeTagText = null
         badgeArmedDot = null
-        ioExecutor.shutdownNow()
+        runCatching { ioExecutor.shutdownNow() }
     }
 }
