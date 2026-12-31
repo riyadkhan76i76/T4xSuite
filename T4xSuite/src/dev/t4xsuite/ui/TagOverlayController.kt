@@ -57,6 +57,8 @@ class TagOverlayController(
             "(function(){var c=window.__TT_ANDROID_CTRL__;return (c&&typeof c.toggleHud==='function')?c.toggleHud():'missing';})();"
         private const val HIDE_HUD_JS =
             "(function(){var c=window.__TT_ANDROID_CTRL__;if(c&&typeof c.hideHud==='function'){return Boolean(c.hideHud());}return false;})();"
+        private const val SHOW_IF_OPEN_JS =
+            "(function(){var c=window.__TT_ANDROID_CTRL__;if(c&&!c._userClosed&&typeof c.showHud==='function'){return Boolean(c.showHud());}return false;})();"
         private const val HISTORY_SYNC_DEBOUNCE_MS = 140L
         private const val HISTORY_DISPATCH_TIMEOUT_MS = 1500L
         private const val HISTORY_SEED_MAX_ITEMS = 18
@@ -375,9 +377,9 @@ class TagOverlayController(
         if (webViewRef?.get() !== view) webViewRef = WeakReference(view)
         val http = isHttpUrl(url)
         updateActiveIndicator(http)
-        hudOpenedByUser = false
         historySeeded = false
         if (!http) {
+            hudOpenedByUser = false
             lastFallbackUrl = null
             return
         }
@@ -406,8 +408,10 @@ class TagOverlayController(
         }
         // When user has not activated TriggerTap, run ZERO JS/IPC on the page.
         if (!scriptActivated) return
-        // When user did not tap the red TT badge, ensure BFCache-restored pages also stay hidden.
-        if (!hudOpenedByUser) {
+        // Keep HUD open across SPA reloads/redirects if the user opened it; only hide when closed.
+        if (hudOpenedByUser) {
+            runCatching { view.evaluateJavascript(SHOW_IF_OPEN_JS, null) }
+        } else {
             runCatching { view.evaluateJavascript(HIDE_HUD_JS, null) }
         }
         // When DOCUMENT_START_SCRIPT is active, skip the 2 MB fallback probe entirely to avoid IPC lag.
@@ -415,7 +419,7 @@ class TagOverlayController(
         if (lastFallbackUrl == url || fallbackInjectInFlight) return
         if (wrappedScript != null) {
             lastFallbackUrl = url
-            injectNow(view, showAfter = false)
+            injectNow(view, showAfter = hudOpenedByUser)
         } else {
             pendingFallbackInject = true
         }

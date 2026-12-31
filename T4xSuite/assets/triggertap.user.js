@@ -28502,6 +28502,9 @@
 
   function setHudHidden(hidden) {
     if (userClosed || !userAllowedHud) hidden = true;
+    if (hidden && !isIframe && !userClosed && userAllowedHud && WIN.__TT_ANDROID_CTRL__ && WIN.__TT_ANDROID_CTRL__._pinned) {
+      return;
+    }
     if (!hidden) mountRootEl();
     if (hudHidden === hidden) return;
     hudHidden = hidden;
@@ -28643,6 +28646,10 @@
           );
         if (!challengerBetter) best = cur;
       }
+    }
+
+    if (!isIframe && !userClosed && userAllowedHud && WIN.__TT_ANDROID_CTRL__ && WIN.__TT_ANDROID_CTRL__._pinned) {
+      best = myClaim;
     }
 
     currentHudWinner = best;
@@ -35673,14 +35680,23 @@
         return false;
       }
     },
+    _pinned: false,
+    _userClosed: false,
     showHud: function () {
       try {
+        androidCtrl._pinned = true;
+        androidCtrl._userClosed = false;
         userClosed = false;
         userAllowedHud = true;
+        userTouchedHud = true;
         hudHidden = false;
         minimized = false;
         if (typeof mountRootEl === 'function') mountRootEl();
-        if (typeof root !== 'undefined' && root) root.style.display = 'block';
+        if (typeof root !== 'undefined' && root) {
+          root.style.display = 'block';
+          root.style.visibility = 'visible';
+          root.style.opacity = '1';
+        }
         if (typeof panel !== 'undefined' && panel) {
           panel.style.display = 'flex';
           panel.style.opacity = '1';
@@ -35705,6 +35721,9 @@
         if (typeof syncPositionFromAnchor === 'function') syncPositionFromAnchor();
         if (typeof syncUI === 'function') syncUI();
         if (typeof syncDomObserverMode === 'function') syncDomObserverMode();
+        if (typeof evaluateHudWinner === 'function' && !isIframe) {
+          try { evaluateHudWinner(); } catch {}
+        }
         if (showLogs && typeof renderLogs === 'function') {
           try { renderLogs(true); } catch {}
         }
@@ -35713,6 +35732,8 @@
     },
     hideHud: function () {
       try {
+        androidCtrl._pinned = false;
+        androidCtrl._userClosed = true;
         userAllowedHud = false;
         hudHidden = true;
         if (typeof crosshair !== 'undefined' && crosshair) crosshair.style.display = 'none';
