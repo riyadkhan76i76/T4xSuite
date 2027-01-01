@@ -22,6 +22,8 @@ import { RepeaterTab } from './components/RepeaterTab';
 import { HubTab } from './components/HubTab';
 import { AboutTab } from './components/AboutTab';
 import { TagOverlay } from './components/TagOverlay';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { trafficWorker } from './lib/trafficWorkerClient';
 import type { TrafficExchange } from './types';
 
@@ -198,8 +200,9 @@ export function App() {
           <div className="header-wordmark">
             <span className="wordmark-text">T4XSUITE</span>
           </div>
-          <div />
+          <PWAInstallButton compact />
         </header>
+        <OfflineIndicator />
 
         <main className="workspace">
           {route === 'browser' && (

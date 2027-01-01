@@ -83,6 +83,8 @@
     color: var(--text);
     font-family: var(--sans);
     -webkit-font-smoothing: antialiased;
+    -webkit-text-size-adjust: 100%;
+    overscroll-behavior-y: none;
   }
 
   body {
@@ -144,6 +146,7 @@
 /* Outer centering wrapper for desktop viewing */
 .viewport-stage {
   min-height: 100vh;
+  min-height: 100dvh;
   width: 100%;
   display: flex;
   justify-content: center;
@@ -156,6 +159,7 @@
   width: 100%;
   max-width: 460px;
   min-height: 100vh;
+  min-height: 100dvh;
   display: flex;
   flex-direction: column;
   background-color: #080a0e;
@@ -167,6 +171,12 @@
   background-attachment: fixed;
   overflow-x: hidden;
   box-shadow: 0 0 80px rgba(0, 0, 0, 0.9);
+}
+
+@supports (-webkit-touch-callout: none) {
+  .app-shell {
+    background-attachment: scroll;
+  }
 }
 
 @media (min-width: 520px) {
@@ -182,11 +192,13 @@
   top: 0;
   z-index: 30;
   display: grid;
-  grid-template-columns: 44px 1fr 44px;
+  grid-template-columns: 44px 1fr auto;
   align-items: center;
-  padding: 12px 14px 8px;
+  gap: 8px;
+  padding: calc(12px + env(safe-area-inset-top, 0px)) calc(14px + env(safe-area-inset-right, 0px)) 8px calc(14px + env(safe-area-inset-left, 0px));
   background: linear-gradient(180deg, rgba(8, 10, 14, 0.92), rgba(8, 10, 14, 0.65));
   backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
 }
 
 .header-logo-btn {
@@ -231,7 +243,7 @@
 .workspace {
   flex: 1;
   width: 100%;
-  padding: 6px 14px 96px;
+  padding: 6px calc(14px + env(safe-area-inset-right, 0px)) calc(96px + env(safe-area-inset-bottom, 0px)) calc(14px + env(safe-area-inset-left, 0px));
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -240,10 +252,10 @@
 /* Floating Bottom Liquid-Glass Dock */
 .dock-wrap {
   position: fixed;
-  bottom: 10px;
+  bottom: calc(10px + env(safe-area-inset-bottom, 0px));
   left: 50%;
   transform: translateX(-50%);
-  width: calc(100% - 20px);
+  width: calc(100% - 20px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
   max-width: 440px;
   z-index: 50;
   pointer-events: none;
@@ -1143,7 +1155,7 @@
 
 .toast {
   position: fixed;
-  bottom: 84px;
+  bottom: calc(84px + env(safe-area-inset-bottom, 0px));
   left: 50%;
   transform: translateX(-50%);
   z-index: 70;

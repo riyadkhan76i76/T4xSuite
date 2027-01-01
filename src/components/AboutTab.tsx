@@ -12,6 +12,7 @@ import {
   Sparkles,
   Star,
 } from 'lucide-react';
+import { PWAInstallButton } from './PWAInstallButton';
 
 export const AboutTab: React.FC = () => {
   return (
@@ -45,6 +46,9 @@ export const AboutTab: React.FC = () => {
           >
             <RefreshCw size={13} /> Check update
           </a>
+        </div>
+        <div style={{ marginTop: 12, display: 'flex', justifyContent: 'center' }}>
+          <PWAInstallButton />
         </div>
         <p style={{ margin: '18px 0 6px', fontSize: 14, color: '#B7C2CF', lineHeight: 1.55 }}>
           Non-root Android HTTP/HTTPS proxy and pentest toolkit. A lightweight Burp Suite alternative.
