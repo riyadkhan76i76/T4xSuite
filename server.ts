@@ -309,8 +309,31 @@ async function startServer() {
   } else {
     const { createServer } = await import('vite');
     const vite = await createServer({
-      server: { middlewareMode: true, host: '0.0.0.0', port: PORT, hmr: false },
+      server: { middlewareMode: true, host: '0.0.0.0', port: PORT, hmr: false, ws: false },
       appType: 'spa',
+    });
+    app.get('/@vite/client', async (_req, res, next) => {
+      try {
+        const result = await vite.transformRequest('/@vite/client');
+        if (!result) return next();
+        const patched = result.code
+          .replace(
+            /transport\.connect\(createHMRHandler\(handleMessage\)\);?/g,
+            '/* HMR WebSocket disabled in preview environment */'
+          )
+          .replace(
+            /throw new Error\("send was called before connect"\);?/g,
+            'return;'
+          )
+          .replace(
+            /throw new Error\("invoke was called before connect"\);?/g,
+            'return;'
+          );
+        res.setHeader('Cache-Control', 'no-store');
+        res.type('application/javascript').send(patched);
+      } catch (err) {
+        next(err);
+      }
     });
     app.use(vite.middlewares);
   }

@@ -14,6 +14,7 @@ jobs:
     outputs:
       has_android: ${{ steps.check.outputs.has_android }}
       has_web: ${{ steps.check.outputs.has_web }}
+      has_ios: ${{ steps.check.outputs.has_ios }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -31,12 +32,19 @@ jobs:
           else
             echo "has_web=false" >> "$GITHUB_OUTPUT"
           fi
+          if [ -f "ios/project.yml" ]; then
+            echo "has_ios=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_ios=false" >> "$GITHUB_OUTPUT"
+          fi
 
   build-apk:
     name: Build Android APK
     needs: detect
     if: needs.detect.outputs.has_android == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -80,6 +88,32 @@ jobs:
           path: T4xSuite/build/T4xSuite.apk
           if-no-files-found: error
 
+      - name: Publish APK to GitHub Release
+        if: ${{ github.event_name != 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            LATEST_FLAG=""
+            if [[ "$TAG" == v* ]]; then LATEST_FLAG="--latest"; fi
+          else
+            TAG="latest"
+            LATEST_FLAG="--latest"
+          fi
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --title "T4xSuite ($TAG)" \
+              --notes "Direct GitHub download: T4xSuite.apk (full Android app) & T4xSuite.ipa (unsigned iPhone sideload build)." \
+              $LATEST_FLAG || true
+          fi
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" T4xSuite/build/T4xSuite.apk --clobber; then
+              break
+            fi
+            sleep 2
+          done
+
   build-web:
     name: Build Web Workbench
     needs: detect
@@ -109,3 +143,87 @@ jobs:
         with:
           name: T4xSuite-Web-Dist
           path: dist
+
+  build-ios:
+    name: Build iOS IPA
+    needs: detect
+    if: needs.detect.outputs.has_ios == 'true'
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Build bundled web workbench
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+
+      - name: Stage iOS resources
+        run: |
+          rm -rf ios/Resources
+          mkdir -p ios/Resources/web
+          cp -r dist/* ios/Resources/web/
+          cp T4xSuite/assets/triggertap.user.js ios/Resources/triggertap.user.js
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project and build unsigned IPA
+        working-directory: ios
+        run: |
+          xcodegen generate
+          xcodebuild \
+            -project T4xSuite.xcodeproj \
+            -scheme T4xSuite \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/derived \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+          rm -rf build/Payload build/T4xSuite.ipa
+          mkdir -p build/Payload
+          cp -r build/derived/Build/Products/Release-iphoneos/T4xSuite.app build/Payload/
+          cd build && zip -qry T4xSuite.ipa Payload
+
+      - name: Upload Built iOS IPA
+        uses: actions/upload-artifact@v6
+        with:
+          name: T4xSuite-iOS-IPA
+          path: ios/build/T4xSuite.ipa
+          if-no-files-found: error
+
+      - name: Publish iOS IPA to GitHub Release
+        if: ${{ github.event_name != 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            LATEST_FLAG=""
+            if [[ "$TAG" == v* ]]; then LATEST_FLAG="--latest"; fi
+          else
+            TAG="latest"
+            LATEST_FLAG="--latest"
+          fi
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --title "T4xSuite ($TAG)" \
+              --notes "Direct GitHub download: T4xSuite.apk (full Android app) & T4xSuite.ipa (unsigned iPhone sideload build)." \
+              $LATEST_FLAG || true
+          fi
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" ios/build/T4xSuite.ipa --clobber; then
+              break
+            fi
+            sleep 2
+          done
