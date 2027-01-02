@@ -85,6 +85,20 @@ final class TrafficStore {
     private(set) var records: [TrafficRecord] = []
     var captureEnabled: Bool = true
     var onChange: (() -> Void)?
+    var onNewRecord: ((TrafficRecord) -> Void)?
+
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss.SSS"
+        return f
+    }()
+
+    private static let staticAssetRegex: NSRegularExpression? = {
+        try? NSRegularExpression(
+            pattern: "\\.(?:png|jpe?g|gif|webp|svg|ico|avif|bmp|tiff?|woff2?|ttf|otf|eot|css|map|mp4|webm|mp3|wav|ogg|m4a|wasm)(?:$|[?#])",
+            options: [.caseInsensitive]
+        )
+    }()
 
     private init() {}
 
@@ -94,7 +108,96 @@ final class TrafficStore {
         if records.count > maxRecords {
             records.removeLast(records.count - maxRecords)
         }
+        onNewRecord?(record)
         onChange?()
+    }
+
+    static func parseHeadersDict(_ raw: String) -> [String: String] {
+        var dict: [String: String] = [:]
+        guard !raw.isEmpty else { return dict }
+        for line in raw.components(separatedBy: .newlines) {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let key = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
+            let val = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            if !key.isEmpty {
+                dict[key] = val
+            }
+        }
+        return dict
+    }
+
+    static func isStaticNoise(_ url: String, mime: String, transport: TrafficTransport) -> Bool {
+        if transport == .ws || transport == .sse { return false }
+        let m = mime.lowercased()
+        if m.hasPrefix("image/") || m.hasPrefix("font/") || m.hasPrefix("audio/") || m.hasPrefix("video/") || m.contains("text/css") {
+            return true
+        }
+        guard let regex = staticAssetRegex else { return false }
+        let range = NSRange(location: 0, length: (url as NSString).length)
+        return regex.firstMatch(in: url, options: [], range: range) != nil
+    }
+
+    static func toIngestHistoryItem(_ rec: TrafficRecord) -> [String: Any]? {
+        if isStaticNoise(rec.url, mime: rec.mimeType, transport: rec.transport) {
+            return nil
+        }
+        let isWsOut = (rec.transport == .ws && (rec.method == "WS-OUT" || rec.direction == "CLIENT -> SERVER"))
+        let isWs = (rec.transport == .ws)
+        let isSse = (rec.transport == .sse)
+
+        let src: String
+        let kind: String
+        let direction: String
+        let text: String
+        let allowClick: Bool
+
+        if isWs {
+            src = "WS"
+            if isWsOut {
+                kind = "WS-OUT"
+                direction = "CLIENT -> SERVER"
+                text = rec.requestBody
+                allowClick = false
+            } else {
+                kind = "WS-IN"
+                direction = "SERVER -> CLIENT"
+                text = rec.responseBody
+                allowClick = true
+            }
+        } else if isSse {
+            src = "SSE"
+            kind = "SSE"
+            direction = "SERVER -> CLIENT"
+            text = rec.responseBody
+            allowClick = true
+        } else {
+            src = "HTTP"
+            kind = "HTTP"
+            direction = "SERVER -> CLIENT"
+            text = rec.responseBody
+            allowClick = (rec.status > 0)
+        }
+
+        let payloadBytes = text.utf8.count
+        return [
+            "key": rec.id,
+            "src": src,
+            "kind": kind,
+            "direction": direction,
+            "text": text,
+            "allowClick": allowClick,
+            "method": rec.method,
+            "url": rec.url,
+            "status": rec.status,
+            "transport": rec.transport.rawValue,
+            "contentType": rec.mimeType,
+            "durationMs": rec.durationMs,
+            "sizeBytes": payloadBytes,
+            "time": timeFormatter.string(from: rec.timestamp),
+            "reqBody": rec.requestBody,
+            "reqHeaders": parseHeadersDict(rec.requestHeaders),
+            "resHeaders": parseHeadersDict(rec.responseHeaders)
+        ]
     }
 
     func clear() {
@@ -218,8 +321,14 @@ final class TrafficStore {
         catch (e) { return String(u || ""); }
       }
 
+      function isStaticUrl(u) {
+        return /\.(?:png|jpe?g|gif|webp|svg|ico|avif|bmp|tiff?|woff2?|ttf|otf|eot|css|map|mp4|webm|mp3|wav|ogg|m4a|wasm)(?:$|[?#])/i.test(String(u || ""));
+      }
+
       function send(payload) {
         try {
+          if (payload.transport === "HTTP" && isStaticUrl(payload.url)) return;
+          if (payload.transport === "HTTP" && payload.mimeType && /^(image|font|audio|video)\/|text\/css/i.test(payload.mimeType)) return;
           payload.id = "ios-" + Date.now() + "-" + (++seq);
           if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.t4xBridge) {
             window.webkit.messageHandlers.t4xBridge.postMessage(payload);

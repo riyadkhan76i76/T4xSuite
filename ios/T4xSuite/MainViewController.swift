@@ -126,6 +126,14 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKScript
     private var desktopMode = false
     private let schemeHandler = LocalDistSchemeHandler()
 
+    // Zero-lag Android-parity sync & UI coalescing state
+    private var pendingIngestItems: [[String: Any]] = []
+    private var ingestWorkItem: DispatchWorkItem?
+    private var ingestInFlight = false
+    private var uiRefreshWorkItem: DispatchWorkItem?
+    private let maxIngestBatch = 36
+    private let maxPendingIngest = 240
+
     private let headerBar = UIView()
     private let statusDot = UIView()
     private let browserChrome = UIStackView()
@@ -175,16 +183,19 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKScript
               let raw = try? String(contentsOf: url, encoding: .utf8) else {
             return nil
         }
+        // Match Android TagOverlayController.kt: run strictly in main frame with app-data-only mode
+        // so TriggerTap receives clean HTTP/HTTPS/WS/SSE flows via ingestHistory with zero iframe lag or NO-CORS noise.
         let wrapped = """
         (function(){
           try {
             if (window.__TRIGGERTAP_ACTIVE__ || !/^https?:$/i.test(location.protocol)) return;
             window.__TT_START_HIDDEN__ = true;
+            window.__TT_APP_DATA_ONLY__ = true;
           } catch (e) { return; }
         \(raw)
         })();
         """
-        return WKUserScript(source: wrapped, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+        return WKUserScript(source: wrapped, injectionTime: .atDocumentStart, forMainFrameOnly: true)
     }
 
     private func setupWebViews() {
@@ -527,17 +538,78 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKScript
     }
 
     private func bindStore() {
+        TrafficStore.shared.onNewRecord = { [weak self] rec in
+            guard let self, let item = TrafficStore.toIngestHistoryItem(rec) else { return }
+            self.enqueueIngestItem(item)
+        }
         TrafficStore.shared.onChange = { [weak self] in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                let count = TrafficStore.shared.records.count
-                self.ttCountLabel.text = count > 999 ? "999+" : "\(count)"
-                self.statusDot.backgroundColor = TrafficStore.shared.captureEnabled ? T4xTheme.emerald : T4xTheme.amber
-                self.proxyPanel.refresh()
-                self.historyPanel.refresh()
-                self.aboutPanel.refresh()
+            self?.scheduleUiRefresh()
+        }
+    }
+
+    private func enqueueIngestItem(_ item: [String: Any]) {
+        pendingIngestItems.append(item)
+        if pendingIngestItems.count > maxPendingIngest {
+            pendingIngestItems.removeFirst(pendingIngestItems.count - maxPendingIngest)
+        }
+        scheduleIngestFlush(immediate: false)
+    }
+
+    private func scheduleIngestFlush(immediate: Bool) {
+        ingestWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.flushIngestBatch()
+        }
+        ingestWorkItem = work
+        if immediate {
+            DispatchQueue.main.async(execute: work)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: work)
+        }
+    }
+
+    private func flushIngestBatch() {
+        guard !ingestInFlight, !pendingIngestItems.isEmpty else { return }
+        guard let currentUrl = liveWebView.url?.absoluteString, currentUrl.hasPrefix("http") else { return }
+
+        let take = min(maxIngestBatch, pendingIngestItems.count)
+        let batch = Array(pendingIngestItems.prefix(take))
+        pendingIngestItems.removeFirst(take)
+
+        guard let data = try? JSONSerialization.data(withJSONObject: batch, options: []),
+              let jsonArray = String(data: data, encoding: .utf8) else {
+            if !pendingIngestItems.isEmpty { scheduleIngestFlush(immediate: false) }
+            return
+        }
+
+        let js = "(function(){var c=window.__TT_ANDROID_CTRL__;if(!c||typeof c.ingestHistory!=='function')return 0;return c.ingestHistory(\(jsonArray));})();"
+        ingestInFlight = true
+        liveWebView.evaluateJavaScript(js) { [weak self] _, _ in
+            guard let self else { return }
+            self.ingestInFlight = false
+            if !self.pendingIngestItems.isEmpty {
+                self.scheduleIngestFlush(immediate: false)
             }
         }
+    }
+
+    private func scheduleUiRefresh() {
+        uiRefreshWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let count = TrafficStore.shared.records.count
+            self.ttCountLabel.text = count > 999 ? "999+" : "\(count)"
+            self.statusDot.backgroundColor = TrafficStore.shared.captureEnabled ? T4xTheme.emerald : T4xTheme.amber
+            // Only reload the active panel to avoid tableView lag while browsing live WS sites.
+            switch self.activeTab {
+            case .proxy: self.proxyPanel.refresh()
+            case .history: self.historyPanel.refresh()
+            case .about: self.aboutPanel.refresh()
+            default: break
+            }
+        }
+        uiRefreshWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
     }
 
     private func makeSmallIconButton(_ symbol: String, action: Selector) -> UIButton {
@@ -670,6 +742,7 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKScript
     @objc private func clearBrowserData() {
         let types = WKWebsiteDataStore.allWebsiteDataTypes()
         WKWebsiteDataStore.default().removeData(ofTypes: types, modifiedSince: Date(timeIntervalSince1970: 0)) { [weak self] in
+            self?.pendingIngestItems.removeAll()
             TrafficStore.shared.clear()
             self?.loadWelcomePage()
         }
@@ -704,6 +777,14 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKScript
             let state = (result as? String)?.trimmingCharacters(in: CharacterSet(charactersIn: "\"")) ?? ""
             if state == "shown" {
                 self.hudOpenedByUser = true
+                // Immediately replay recent captured flows into TriggerTap just like Android.
+                let recent = Array(TrafficStore.shared.records.prefix(36).reversed())
+                for rec in recent {
+                    if let item = TrafficStore.toIngestHistoryItem(rec) {
+                        self.pendingIngestItems.append(item)
+                    }
+                }
+                self.scheduleIngestFlush(immediate: true)
             } else if state == "hidden" {
                 self.hudOpenedByUser = false
             } else {
@@ -746,6 +827,7 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKScript
                 "(function(){var c=window.__TT_ANDROID_CTRL__;if(c&&!c._userClosed&&typeof c.showHud==='function')c.showHud();})();",
                 completionHandler: nil
             )
+            scheduleIngestFlush(immediate: true)
         }
     }
 }
