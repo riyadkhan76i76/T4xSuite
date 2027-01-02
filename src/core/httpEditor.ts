@@ -203,6 +203,45 @@ export function formatRawResponse(
   return `${head}\n\n${body}`;
 }
 
+export function parseRawHttpResponse(
+  raw: string,
+  fallbackStatus = 200,
+  fallbackStatusText = ''
+): { status: number; statusText: string; headers: HeaderPair[]; body: string; contentType: string } {
+  const normalized = raw.replace(/\r\n/g, '\n');
+  const sepIdx = normalized.indexOf('\n\n');
+  const headPart = sepIdx >= 0 ? normalized.slice(0, sepIdx) : normalized;
+  const body = sepIdx >= 0 ? normalized.slice(sepIdx + 2) : '';
+  const lines = headPart.split('\n');
+  let status = fallbackStatus;
+  let statusText = fallbackStatusText;
+  let startLine = 0;
+
+  if (lines.length > 0 && /^HTTP\/[\d.]+\s+(\d{3})/i.test(lines[0].trim())) {
+    const m = lines[0].trim().match(/^HTTP\/[\d.]+\s+(\d{3})(?:\s+(.*))?$/i);
+    if (m) {
+      status = Number(m[1]) || fallbackStatus;
+      statusText = (m[2] ?? '').trim();
+    }
+    startLine = 1;
+  }
+
+  const headers: HeaderPair[] = [];
+  let contentType = '';
+  for (let i = startLine; i < lines.length; i++) {
+    const line = lines[i];
+    const colon = line.indexOf(':');
+    if (colon <= 0) continue;
+    const name = line.slice(0, colon).trim();
+    const value = line.slice(colon + 1).trim();
+    if (!name) continue;
+    headers.push({ name, value });
+    if (name.toLowerCase() === 'content-type') contentType = value;
+  }
+
+  return { status, statusText, headers, body, contentType };
+}
+
 export function copyAsCurl(raw: string, scheme: 'http' | 'https'): string {
   const p = parseRawHttpRequest(raw, scheme);
   const q = (s: string) => `'${s.replace(/'/g, `'\"'\"'`)}'`;

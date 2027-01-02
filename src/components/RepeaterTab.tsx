@@ -8,6 +8,7 @@ import {
   formatBytes,
   formatRawResponse,
   parseRawHttpRequest,
+  parseRawHttpResponse,
   prettyPrintBody,
   statusColorHex,
   toHexDump,
@@ -30,6 +31,7 @@ interface RepeaterTabProps {
   onChangeIntruderRequest: (text: string) => void;
   proxyEnabled: boolean;
   interceptRequests: boolean;
+  interceptResponses: boolean;
   rules: MatchReplaceRule[];
   onQueuePause: (item: PausedExchange) => void;
   onRecordExchange: (ex: Exchange) => void;
@@ -52,6 +54,7 @@ export const RepeaterTab: React.FC<RepeaterTabProps> = ({
   onChangeIntruderRequest,
   proxyEnabled,
   interceptRequests,
+  interceptResponses,
   rules,
   onQueuePause,
   onRecordExchange,
@@ -188,7 +191,40 @@ export const RepeaterTab: React.FC<RepeaterTabProps> = ({
 
     onUpdateTab(active.id, { loading: true, error: null });
     try {
-      const result = await executeRawSend(rawToSend, active.scheme, 'repeater');
+      let result = await executeRawSend(rawToSend, active.scheme, 'repeater');
+      if (proxyEnabled && interceptResponses) {
+        onNotify('Response paused in Proxy → Intercept.');
+        const rawResp = formatRawResponse(result.status, result.statusText, result.headers, result.body);
+        const decision = await new Promise<{ action: 'forward' | 'drop'; editedRaw?: string }>((resolve) => {
+          onQueuePause({
+            id: `rres-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            kind: 'response',
+            timestamp: Date.now(),
+            method: rawToSend.split(' ')[0] || 'GET',
+            url: result.url || parsedUrl,
+            status: result.status,
+            rawRequest: rawToSend,
+            rawResponse: rawResp,
+            resolve: (action, editedRaw) => resolve({ action, editedRaw }),
+          });
+        });
+        if (decision.action === 'drop') {
+          onUpdateTab(active.id, { loading: false, error: 'Response dropped in Proxy queue.' });
+          return;
+        }
+        if (decision.editedRaw) {
+          const parsedResp = parseRawHttpResponse(decision.editedRaw, result.status, result.statusText);
+          result = {
+            ...result,
+            status: parsedResp.status,
+            statusText: parsedResp.statusText,
+            headers: parsedResp.headers,
+            body: parsedResp.body,
+            sizeBytes: parsedResp.body.length,
+            contentType: parsedResp.contentType || result.contentType,
+          };
+        }
+      }
       onUpdateTab(active.id, { response: result, loading: false, error: null });
       setSide('response');
     } catch (err) {

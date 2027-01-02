@@ -685,10 +685,43 @@ final class RepeaterPanelView: UIView, UITextFieldDelegate {
         }
 
         let method = methods[methodSeg.selectedSegmentIndex]
+        let rawHeaders = headersView.text ?? ""
+        let rawBody = bodyView.text ?? ""
+
+        if TrafficStore.shared.interceptRequests {
+            statusLabel.text = "Paused in Proxy → Intercept..."
+            statusLabel.textColor = T4xTheme.gold
+            let rawReq = TrafficStore.formatRawHttpRequest(method: method, url: rawUrl, headers: rawHeaders, body: rawBody)
+            let item = PausedInterceptItem(
+                id: "ir-\(UUID().uuidString)",
+                kind: "request",
+                method: method,
+                url: rawUrl,
+                status: 0,
+                rawText: rawReq
+            ) { [weak self] action, edited in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if action == "drop" {
+                        self.statusLabel.text = "Request dropped in Proxy"
+                        self.statusLabel.textColor = T4xTheme.crimson
+                        return
+                    }
+                    let parsed = TrafficStore.parseRawHttpRequest(edited ?? rawReq, fallbackMethod: method, fallbackUrl: rawUrl)
+                    self.executeSend(method: parsed.method, url: url, rawUrl: rawUrl, rawHeaders: parsed.headers, rawBody: parsed.body)
+                }
+            }
+            TrafficStore.shared.enqueuePaused(item)
+            return
+        }
+
+        executeSend(method: method, url: url, rawUrl: rawUrl, rawHeaders: rawHeaders, rawBody: rawBody)
+    }
+
+    private func executeSend(method: String, url: URL, rawUrl: String, rawHeaders: String, rawBody: String) {
         var req = URLRequest(url: url, timeoutInterval: 30)
         req.httpMethod = method
 
-        let rawHeaders = headersView.text ?? ""
         for line in rawHeaders.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let colon = trimmed.firstIndex(of: ":") else { continue }
@@ -699,7 +732,6 @@ final class RepeaterPanelView: UIView, UITextFieldDelegate {
             }
         }
 
-        let rawBody = bodyView.text ?? ""
         if !rawBody.isEmpty && method != "GET" && method != "HEAD" {
             req.httpBody = rawBody.data(using: .utf8)
         }
@@ -728,26 +760,56 @@ final class RepeaterPanelView: UIView, UITextFieldDelegate {
                 let bodyText = data.flatMap { String(data: $0, encoding: .utf8) } ?? "(\(data?.count ?? 0) bytes binary)"
                 let mime = http?.mimeType ?? ""
 
-                self.statusLabel.text = "HTTP \(code) · \(elapsed)ms · \(data?.count ?? 0) bytes"
-                self.statusLabel.textColor = (200..<300).contains(code) ? T4xTheme.emerald : T4xTheme.amber
-                self.responseView.text = "=== HEADERS ===\n\(resHeaders)\n\n=== BODY ===\n\(bodyText)"
+                let finalize: (Int, String, String) -> Void = { [weak self] finalCode, finalHeaders, finalBody in
+                    guard let self else { return }
+                    self.statusLabel.text = "HTTP \(finalCode) · \(elapsed)ms · \(finalBody.utf8.count) bytes"
+                    self.statusLabel.textColor = (200..<300).contains(finalCode) ? T4xTheme.emerald : T4xTheme.amber
+                    self.responseView.text = "=== HEADERS ===\n\(finalHeaders)\n\n=== BODY ===\n\(finalBody)"
+                    let rec = TrafficRecord(
+                        id: UUID().uuidString,
+                        timestamp: Date(),
+                        transport: .http,
+                        method: method,
+                        url: rawUrl,
+                        status: finalCode,
+                        durationMs: elapsed,
+                        mimeType: mime,
+                        requestHeaders: rawHeaders,
+                        requestBody: rawBody,
+                        responseHeaders: finalHeaders,
+                        responseBody: String(finalBody.prefix(65536)),
+                        direction: "REPEATER"
+                    )
+                    TrafficStore.shared.add(rec)
+                }
 
-                let rec = TrafficRecord(
-                    id: UUID().uuidString,
-                    timestamp: Date(),
-                    transport: .http,
-                    method: method,
-                    url: rawUrl,
-                    status: code,
-                    durationMs: elapsed,
-                    mimeType: mime,
-                    requestHeaders: rawHeaders,
-                    requestBody: rawBody,
-                    responseHeaders: resHeaders,
-                    responseBody: String(bodyText.prefix(65536)),
-                    direction: "REPEATER"
-                )
-                TrafficStore.shared.add(rec)
+                if TrafficStore.shared.interceptResponses {
+                    self.statusLabel.text = "Response paused in Proxy → Intercept..."
+                    self.statusLabel.textColor = T4xTheme.cyan
+                    let rawResp = TrafficStore.formatRawHttpResponse(status: code, headers: resHeaders, body: bodyText)
+                    let item = PausedInterceptItem(
+                        id: "irs-\(UUID().uuidString)",
+                        kind: "response",
+                        method: method,
+                        url: rawUrl,
+                        status: code,
+                        rawText: rawResp
+                    ) { [weak self] action, edited in
+                        DispatchQueue.main.async {
+                            guard let self else { return }
+                            if action == "drop" {
+                                self.statusLabel.text = "Response dropped in Proxy"
+                                self.statusLabel.textColor = T4xTheme.crimson
+                                return
+                            }
+                            let pr = TrafficStore.parseRawHttpResponse(edited ?? rawResp, fallbackStatus: code)
+                            finalize(pr.status, pr.headers, pr.body)
+                        }
+                    }
+                    TrafficStore.shared.enqueuePaused(item)
+                } else {
+                    finalize(code, resHeaders, bodyText)
+                }
             }
         }.resume()
     }

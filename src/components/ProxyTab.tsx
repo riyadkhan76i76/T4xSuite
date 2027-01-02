@@ -10,6 +10,8 @@ interface ProxyTabProps {
   onToggleProxy: () => void;
   interceptRequests: boolean;
   onToggleIntercept: () => void;
+  interceptResponses: boolean;
+  onToggleInterceptResponses: () => void;
   rules: MatchReplaceRule[];
   onChangeRules: (next: MatchReplaceRule[]) => void;
   paused: PausedExchange[];
@@ -23,6 +25,8 @@ export const ProxyTab: React.FC<ProxyTabProps> = ({
   onToggleProxy,
   interceptRequests,
   onToggleIntercept,
+  interceptResponses,
+  onToggleInterceptResponses,
   rules,
   onChangeRules,
   paused,
@@ -99,7 +103,7 @@ export const ProxyTab: React.FC<ProxyTabProps> = ({
           className={`seg-btn ${section === 'request' ? 'active-gold' : ''}`}
           onClick={() => setSection('request')}
         >
-          <Shield size={14} /> Request ({paused.length})
+          <Shield size={14} /> Intercept ({paused.length})
         </button>
         <button
           className={`seg-btn ${section === 'sitemap' ? 'active-gold' : ''}`}
@@ -157,6 +161,7 @@ export const ProxyTab: React.FC<ProxyTabProps> = ({
               style={{
                 display: 'flex',
                 alignItems: 'center',
+                flexWrap: 'wrap',
                 gap: 10,
                 padding: '10px 14px',
                 borderRadius: 12,
@@ -177,7 +182,15 @@ export const ProxyTab: React.FC<ProxyTabProps> = ({
                   checked={interceptRequests}
                   onChange={onToggleIntercept}
                 />
-                Intercept
+                Req Intercept
+              </label>
+              <label className="row" style={{ gap: 6, fontSize: 11.5, color: 'var(--secondary)', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={interceptResponses}
+                  onChange={onToggleInterceptResponses}
+                />
+                Resp Intercept
               </label>
             </div>
 
@@ -331,22 +344,66 @@ export const ProxyTab: React.FC<ProxyTabProps> = ({
 
       {section === 'request' && (
         <div className="glass-card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+            <div className="row" style={{ gap: 12 }}>
+              <label className="row" style={{ gap: 6, fontSize: 12, color: 'var(--secondary)', cursor: 'pointer' }}>
+                <input type="checkbox" checked={interceptRequests} onChange={onToggleIntercept} />
+                Requests
+              </label>
+              <label className="row" style={{ gap: 6, fontSize: 12, color: 'var(--secondary)', cursor: 'pointer' }}>
+                <input type="checkbox" checked={interceptResponses} onChange={onToggleInterceptResponses} />
+                Responses
+              </label>
+            </div>
+            {paused.length > 0 && (
+              <div className="row" style={{ gap: 6 }}>
+                <button
+                  className="btn-glass btn-danger-soft"
+                  style={{ padding: '6px 10px', fontSize: 11.5 }}
+                  onClick={() => {
+                    paused.forEach((p) => p.resolve('drop'));
+                    setEditedDrafts({});
+                    onNotify(`Dropped ${paused.length} item(s).`);
+                  }}
+                >
+                  Drop All
+                </button>
+                <button
+                  className="btn-glass btn-gold-solid"
+                  style={{ padding: '6px 10px', fontSize: 11.5 }}
+                  onClick={() => {
+                    paused.forEach((p) => {
+                      const original = p.kind === 'response' ? (p.rawResponse ?? '') : p.rawRequest;
+                      p.resolve('forward', editedDrafts[p.id] ?? original);
+                    });
+                    setEditedDrafts({});
+                    onNotify(`Forwarded ${paused.length} item(s).`);
+                  }}
+                >
+                  Forward All
+                </button>
+              </div>
+            )}
+          </div>
+
           {paused.length === 0 ? (
             <div style={{ textAlign: 'center', padding: '42px 12px' }}>
               <Shield size={28} color="var(--gold)" />
-              <div style={{ fontWeight: 700, marginTop: 10 }}>No paused requests</div>
+              <div style={{ fontWeight: 700, marginTop: 10 }}>No paused requests or responses</div>
               <p className="muted" style={{ margin: '4px 0 0' }}>
-                Enable Intercept in Config, then send a request from Repeater to inspect and modify it inline.
+                Turn on Requests or Responses intercept above, then browse a URL or send from Repeater to edit and Forward/Drop inline.
               </p>
             </div>
           ) : (
             paused.map((item) => {
-              const draft = editedDrafts[item.id] ?? item.rawRequest;
+              const isResp = item.kind === 'response';
+              const initial = isResp ? (item.rawResponse ?? '') : item.rawRequest;
+              const draft = editedDrafts[item.id] ?? initial;
               return (
                 <div
                   key={item.id}
                   style={{
-                    border: '1px solid var(--border-gold)',
+                    border: `1px solid ${isResp ? 'rgba(120, 185, 232, 0.55)' : 'var(--border-gold)'}`,
                     borderRadius: 16,
                     padding: 12,
                     background: 'rgba(10, 14, 20, 0.92)',
@@ -356,9 +413,21 @@ export const ProxyTab: React.FC<ProxyTabProps> = ({
                   }}
                 >
                   <div className="row-between">
-                    <span className="sev-badge sev-HIGH">PAUSED</span>
+                    <span
+                      className="sev-badge"
+                      style={{
+                        background: isResp ? 'rgba(120,185,232,0.18)' : 'rgba(214,181,109,0.2)',
+                        color: isResp ? '#78B9E8' : 'var(--gold)',
+                        borderColor: isResp ? 'rgba(120,185,232,0.4)' : 'var(--border-gold)',
+                      }}
+                    >
+                      {isResp ? `RESPONSE ${item.status ?? ''}` : `REQUEST ${item.method}`}
+                    </span>
                     <div className="row">
-                      <button className="btn-glass btn-danger-soft" onClick={() => item.resolve('drop')}>
+                      <button
+                        className="btn-glass btn-danger-soft"
+                        onClick={() => item.resolve('drop')}
+                      >
                         Drop
                       </button>
                       <button
@@ -369,7 +438,7 @@ export const ProxyTab: React.FC<ProxyTabProps> = ({
                       </button>
                     </div>
                   </div>
-                  <div style={{ fontFamily: 'var(--mono)', fontSize: 11.5, color: 'var(--gold)', wordBreak: 'break-all' }}>
+                  <div style={{ fontFamily: 'var(--mono)', fontSize: 11.5, color: isResp ? '#78B9E8' : 'var(--gold)', wordBreak: 'break-all' }}>
                     {item.url}
                   </div>
                   <textarea

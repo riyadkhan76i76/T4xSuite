@@ -1,13 +1,23 @@
 import React, { useState } from 'react';
 import { Flame, Globe, LayoutGrid, RotateCw, Search, Send } from 'lucide-react';
-import type { Exchange, HeaderPair, MatchReplaceRule } from '../core/types';
+import type { Exchange, HeaderPair, MatchReplaceRule, PausedExchange } from '../core/types';
 import { detectProtocol, extractMime, reviewExchange, summarizeHeader } from '../core/har';
 import { applyMatchReplaceToResponse } from '../core/matchReplace';
-import { formatBytes, prettyPrintBody, statusColorHex } from '../core/httpEditor';
+import {
+  formatBytes,
+  formatRawResponse,
+  parseRawHttpRequest,
+  parseRawHttpResponse,
+  prettyPrintBody,
+  statusColorHex,
+} from '../core/httpEditor';
 
 interface BrowserTabProps {
   proxyEnabled: boolean;
+  interceptRequests: boolean;
+  interceptResponses: boolean;
   rules: MatchReplaceRule[];
+  onQueuePause: (item: PausedExchange) => void;
   onRecordExchange: (ex: Exchange) => void;
   onSendToRepeater: (raw: string, scheme: 'http' | 'https') => void;
   onNotify: (msg: string) => void;
@@ -21,7 +31,10 @@ const ENGINES = [
 
 export const BrowserTab: React.FC<BrowserTabProps> = ({
   proxyEnabled,
+  interceptRequests,
+  interceptResponses,
   rules,
+  onQueuePause,
   onRecordExchange,
   onSendToRepeater,
   onNotify,
@@ -65,14 +78,57 @@ export const BrowserTab: React.FC<BrowserTabProps> = ({
       ? 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36'
       : 'Mozilla/5.0 (Linux; Android 15; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36';
 
+    let reqMethod = 'GET';
+    let reqUrl = targetUrl;
+    let reqHeadersMap: Record<string, string> = {
+      'User-Agent': ua,
+      Accept: 'text/html,application/xhtml+xml,application/json,*/*;q=0.8',
+    };
+    let reqBody = '';
+
     try {
+      const parsedTarget = new URL(targetUrl);
+      const fallbackScheme: 'http' | 'https' = parsedTarget.protocol === 'http:' ? 'http' : 'https';
+      const initialRawReq = `GET ${parsedTarget.pathname || '/'}${parsedTarget.search || ''} HTTP/1.1\nHost: ${parsedTarget.host}\nUser-Agent: ${ua}\nAccept: text/html,application/xhtml+xml,application/json,*/*;q=0.8\n\n`;
+
+      if (proxyEnabled && interceptRequests) {
+        onNotify('Request paused in Proxy → Intercept.');
+        const decision = await new Promise<{ action: 'forward' | 'drop'; editedRaw?: string }>((resolve) => {
+          onQueuePause({
+            id: `breq-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            kind: 'request',
+            timestamp: Date.now(),
+            method: 'GET',
+            url: targetUrl,
+            rawRequest: initialRawReq,
+            resolve: (action, editedRaw) => resolve({ action, editedRaw }),
+          });
+        });
+        if (decision.action === 'drop') {
+          setError('Request dropped in Proxy Intercept.');
+          return;
+        }
+        if (decision.editedRaw) {
+          const parsed = parseRawHttpRequest(decision.editedRaw, fallbackScheme);
+          reqMethod = parsed.method;
+          reqUrl = parsed.url;
+          reqBody = parsed.body;
+          reqHeadersMap = {};
+          for (const h of parsed.headers) {
+            if (h.name.toLowerCase() !== 'host') reqHeadersMap[h.name] = h.value;
+          }
+          setAddress(reqUrl);
+        }
+      }
+
       const resp = await fetch('/api/http/send', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          method: 'GET',
-          url: targetUrl,
-          headers: { 'User-Agent': ua, Accept: 'text/html,application/xhtml+xml,application/json,*/*;q=0.8' },
+          method: reqMethod,
+          url: reqUrl,
+          headers: reqHeadersMap,
+          body: reqBody,
         }),
       });
       const data = await resp.json();
@@ -83,48 +139,84 @@ export const BrowserTab: React.FC<BrowserTabProps> = ({
         ? applyMatchReplaceToResponse(rawRespHeaders, String(data.body ?? ''), rules)
         : { headers: rawRespHeaders, body: String(data.body ?? '') };
 
-      const enrichedHeaders: HeaderPair[] = rewritten.headers.map((h) => ({
+      let finalStatus = data.status as number;
+      let finalStatusText = String(data.statusText || '');
+      let finalContentType = String(data.contentType || '');
+      let finalHeaders: HeaderPair[] = rewritten.headers;
+      let finalBody = rewritten.body;
+
+      if (proxyEnabled && interceptResponses) {
+        onNotify('Response paused in Proxy → Intercept.');
+        const rawResp = formatRawResponse(finalStatus, finalStatusText, finalHeaders, finalBody);
+        const decision = await new Promise<{ action: 'forward' | 'drop'; editedRaw?: string }>((resolve) => {
+          onQueuePause({
+            id: `bres-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            kind: 'response',
+            timestamp: Date.now(),
+            method: reqMethod,
+            url: data.url || reqUrl,
+            status: finalStatus,
+            rawRequest: initialRawReq,
+            rawResponse: rawResp,
+            resolve: (action, editedRaw) => resolve({ action, editedRaw }),
+          });
+        });
+        if (decision.action === 'drop') {
+          setError('Response dropped in Proxy Intercept.');
+          return;
+        }
+        if (decision.editedRaw) {
+          const parsedResp = parseRawHttpResponse(decision.editedRaw, finalStatus, finalStatusText);
+          finalStatus = parsedResp.status;
+          finalStatusText = parsedResp.statusText;
+          finalHeaders = parsedResp.headers;
+          finalBody = parsedResp.body;
+          if (parsedResp.contentType) finalContentType = parsedResp.contentType;
+        }
+      }
+
+      const enrichedHeaders: HeaderPair[] = finalHeaders.map((h) => ({
         name: h.name,
         value: h.value,
         summary: summarizeHeader(h.name, h.value),
       }));
 
       setLoaded({
-        url: data.url,
-        status: data.status,
-        statusText: data.statusText || '',
-        contentType: data.contentType || '',
+        url: data.url || reqUrl,
+        status: finalStatus,
+        statusText: finalStatusText,
+        contentType: finalContentType,
         elapsedMs: data.elapsedMs || 0,
-        sizeBytes: data.sizeBytes || rewritten.body.length,
+        sizeBytes: finalBody.length,
         headers: enrichedHeaders,
-        body: rewritten.body,
+        body: finalBody,
       });
 
       if (proxyEnabled) {
-        const u = new URL(data.url);
+        const u = new URL(data.url || reqUrl);
         const scheme: 'http' | 'https' = u.protocol === 'http:' ? 'http' : 'https';
-        const mime = extractMime(data.contentType || '');
+        const mime = extractMime(finalContentType);
         onRecordExchange({
           id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           timestamp: Date.now(),
-          protocol: detectProtocol(data.url, enrichedHeaders),
-          method: 'GET',
+          protocol: detectProtocol(u.href, enrichedHeaders),
+          method: reqMethod,
           scheme,
           host: u.host,
           path: `${u.pathname || '/'}${u.search || ''}`,
           url: u.href,
-          status: data.status,
+          status: finalStatus,
           elapsedMs: data.elapsedMs ?? null,
           mime,
-          sizeBytes: data.sizeBytes ?? rewritten.body.length,
+          sizeBytes: finalBody.length,
           requestHeaders: [
             { name: 'Host', value: u.host },
-            { name: 'User-Agent', value: ua },
+            ...Object.entries(reqHeadersMap).map(([name, value]) => ({ name, value })),
           ],
           responseHeaders: enrichedHeaders,
-          requestBody: '',
-          responseBody: rewritten.body,
-          rules: reviewExchange(scheme, 'GET', data.status, mime, enrichedHeaders),
+          requestBody: reqBody,
+          responseBody: finalBody,
+          rules: reviewExchange(scheme, reqMethod, finalStatus, mime, enrichedHeaders),
           source: 'browser',
         });
       }
@@ -302,9 +394,22 @@ export const BrowserTab: React.FC<BrowserTabProps> = ({
           ) : (
             <iframe
               className="browser-frame"
-              sandbox=""
+              sandbox="allow-forms allow-popups"
               title="Page preview"
-              srcDoc={loaded.body}
+              srcDoc={(() => {
+                const raw = loaded.body || '';
+                if (/<base[\s>]/i.test(raw)) return raw;
+                const safeHref = loaded.url
+                  .replace(/&/g, '&amp;')
+                  .replace(/"/g, '&quot;')
+                  .replace(/</g, '&lt;')
+                  .replace(/>/g, '&gt;');
+                const baseTag = `<base href="${safeHref}" target="_blank" />`;
+                if (/<head[^>]*>/i.test(raw)) {
+                  return raw.replace(/<head[^>]*>/i, (m) => `${m}${baseTag}`);
+                }
+                return `${baseTag}${raw}`;
+              })()}
             />
           )}
         </div>

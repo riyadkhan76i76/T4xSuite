@@ -45,8 +45,9 @@ const DOCK_ITEMS: Array<{ id: RouteId; label: string; icon: React.ReactNode }> =
 
 export function App() {
   const [route, setRoute] = useState<RouteId>('browser');
-  const [proxyEnabled, setProxyEnabled] = useState(false);
+  const [proxyEnabled, setProxyEnabled] = useState(true);
   const [interceptRequests, setInterceptRequests] = useState(false);
+  const [interceptResponses, setInterceptResponses] = useState(false);
   const [rules, setRules] = useState<MatchReplaceRule[]>(() => defaultStarterRules());
   const [paused, setPaused] = useState<PausedExchange[]>([]);
   const [exchanges, setExchanges] = useState<Exchange[]>([]);
@@ -208,7 +209,10 @@ export function App() {
           {route === 'browser' && (
             <BrowserTab
               proxyEnabled={proxyEnabled}
+              interceptRequests={interceptRequests}
+              interceptResponses={interceptResponses}
               rules={rules}
+              onQueuePause={handleQueuePause}
               onRecordExchange={recordExchange}
               onSendToRepeater={handleSendToRepeater}
               onNotify={notify}
@@ -226,6 +230,11 @@ export function App() {
               onToggleIntercept={() => {
                 setInterceptRequests((v) => !v);
                 notify(!interceptRequests ? 'Request interception enabled.' : 'Request interception disabled.');
+              }}
+              interceptResponses={interceptResponses}
+              onToggleInterceptResponses={() => {
+                setInterceptResponses((v) => !v);
+                notify(!interceptResponses ? 'Response interception enabled.' : 'Response interception disabled.');
               }}
               rules={rules}
               onChangeRules={setRules}
@@ -279,6 +288,7 @@ export function App() {
               onChangeIntruderRequest={setIntruderRequest}
               proxyEnabled={proxyEnabled}
               interceptRequests={interceptRequests}
+              interceptResponses={interceptResponses}
               rules={rules}
               onQueuePause={handleQueuePause}
               onRecordExchange={recordExchange}
