@@ -206,9 +206,26 @@ jobs:
             build
           rm -rf build/Payload build/T4xSuite.ipa
           mkdir -p build/Payload
-          cp -r build/derived/Build/Products/Release-iphoneos/T4xSuite.app build/Payload/
-          cd build && zip -qry T4xSuite.ipa Payload
-          ls -lh T4xSuite.ipa
+          ditto build/derived/Build/Products/Release-iphoneos/T4xSuite.app build/Payload/T4xSuite.app
+          APP="build/Payload/T4xSuite.app"
+          test -f "$APP/Info.plist"
+          plutil -lint "$APP/Info.plist"
+          EXEC_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Info.plist")
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")
+          echo "Bundle ID: $BUNDLE_ID | Executable: $EXEC_NAME"
+          [[ "$EXEC_NAME" != *"\$("* && "$BUNDLE_ID" != *"\$("* ]]
+          test -f "$APP/$EXEC_NAME"
+          chmod +x "$APP/$EXEC_NAME"
+          file "$APP/$EXEC_NAME"
+          file "$APP/$EXEC_NAME" | grep -q "arm64"
+          # Ad-hoc sign so integrity checks & TrollStore accept the bundle; signers (Sideloadly/AltStore/ESign) re-sign as needed.
+          codesign --force --sign - --timestamp=none "$APP"
+          codesign --verify --verbose=2 "$APP"
+          (cd build && zip -qry T4xSuite.ipa Payload)
+          unzip -t build/T4xSuite.ipa | tail -n 5
+          unzip -Z1 build/T4xSuite.ipa | grep -qx "Payload/T4xSuite.app/Info.plist"
+          unzip -Z1 build/T4xSuite.ipa | grep -qx "Payload/T4xSuite.app/$EXEC_NAME"
+          ls -lh build/T4xSuite.ipa
 
       - name: Upload Built iOS IPA
         uses: actions/upload-artifact@v6
@@ -234,7 +251,7 @@ jobs:
             gh release create "$TAG" \
               --target "$GITHUB_SHA" \
               --title "T4xSuite ($TAG)" \
-              --notes "Direct GitHub download: T4xSuite.apk (full Android app) & T4xSuite.ipa (unsigned iPhone sideload build)." \
+              --notes "Direct GitHub download: T4xSuite.apk (full Android app) & T4xSuite.ipa (iPhone build). On iPhone, download T4xSuite.ipa directly from Releases (not the zipped Actions artifact) and install via Sideloadly, AltStore, SideStore, TrollStore, or ESign." \
               $LATEST_FLAG || true
           fi
           for attempt in 1 2 3; do

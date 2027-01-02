@@ -1,8 +1,21 @@
 import UIKit
 import WebKit
 
-/// Serves the offline bundled Vite `dist/` assets under `t4x://app/...` so the full
-/// T4xSuite workbench works on iPhone without needing a local Node server.
+/// Prevents WKUserContentController from strongly retaining MainViewController.
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var delegate: WKScriptMessageHandler?
+
+    init(delegate: WKScriptMessageHandler) {
+        self.delegate = delegate
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        delegate?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+/// Serves the offline bundled Vite `dist/` assets under `t4x://app/...` so the
+/// Hub workbench works on iPhone without needing a local Node server.
 final class LocalDistSchemeHandler: NSObject, WKURLSchemeHandler {
     private let webRoot: URL? = Bundle.main.resourceURL?.appendingPathComponent("web")
 
@@ -16,7 +29,6 @@ final class LocalDistSchemeHandler: NSObject, WKURLSchemeHandler {
         if relPath.isEmpty || relPath == "/" {
             relPath = "/index.html"
         }
-        // Prevent path traversal outside the bundled web directory.
         let cleanRel = relPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         var candidate = root.appendingPathComponent(cleanRel).standardizedFileURL
         let rootPath = root.standardizedFileURL.path
@@ -36,7 +48,7 @@ final class LocalDistSchemeHandler: NSObject, WKURLSchemeHandler {
         }
 
         let mime = Self.mimeType(for: candidate.pathExtension.lowercased())
-        let response = HTTPURLResponse(
+        guard let response = HTTPURLResponse(
             url: reqUrl,
             statusCode: 200,
             httpVersion: "HTTP/1.1",
@@ -46,7 +58,10 @@ final class LocalDistSchemeHandler: NSObject, WKURLSchemeHandler {
                 "Access-Control-Allow-Origin": "*",
                 "Cache-Control": "no-cache"
             ]
-        )!
+        ) else {
+            urlSchemeTask.didFailWithError(NSError(domain: "T4xScheme", code: 500))
+            return
+        }
         urlSchemeTask.didReceive(response)
         urlSchemeTask.didReceive(data)
         urlSchemeTask.didFinish()
@@ -74,151 +89,85 @@ final class LocalDistSchemeHandler: NSObject, WKURLSchemeHandler {
     }
 }
 
-final class MainViewController: UIViewController, WKNavigationDelegate, UITextFieldDelegate {
-    private enum Mode {
-        case liveBrowser
-        case workbench
+final class MainViewController: UIViewController, WKNavigationDelegate, WKScriptMessageHandler, UITextFieldDelegate {
+    private enum AppTab: Int, CaseIterable {
+        case browser = 0
+        case proxy = 1
+        case history = 2
+        case repeater = 3
+        case hub = 4
+        case about = 5
+
+        var title: String {
+            switch self {
+            case .browser: return "Browser"
+            case .proxy: return "Proxy"
+            case .history: return "History"
+            case .repeater: return "Repeater"
+            case .hub: return "Hub"
+            case .about: return "About"
+            }
+        }
+
+        var symbolName: String {
+            switch self {
+            case .browser: return "globe"
+            case .proxy: return "network"
+            case .history: return "list.bullet.rectangle"
+            case .repeater: return "arrow.left.arrow.right"
+            case .hub: return "crown"
+            case .about: return "info.circle"
+            }
+        }
     }
 
-    private let obsidianBg = UIColor(red: 0.031, green: 0.039, blue: 0.055, alpha: 1.0)
-    private let surfaceBg = UIColor(red: 0.071, green: 0.090, blue: 0.125, alpha: 1.0)
-    private let gold = UIColor(red: 0.839, green: 0.710, blue: 0.427, alpha: 1.0)
-    private let crimson = UIColor(red: 0.863, green: 0.149, blue: 0.149, alpha: 1.0)
-
-    private var mode: Mode = .liveBrowser
+    private var activeTab: AppTab = .browser
     private var hudOpenedByUser = false
+    private var desktopMode = false
     private let schemeHandler = LocalDistSchemeHandler()
 
-    private lazy var topBar: UIView = {
-        let v = UIView()
-        v.backgroundColor = obsidianBg
-        v.translatesAutoresizingMaskIntoConstraints = false
-        return v
-    }()
+    private let headerBar = UIView()
+    private let statusDot = UIView()
+    private let browserChrome = UIStackView()
+    private let urlField = UITextField()
+    private let mobileToggleBtn = UIButton(type: .system)
 
-    private lazy var modeSegment: UISegmentedControl = {
-        let seg = UISegmentedControl(items: ["Browser + TT", "Workbench"])
-        seg.selectedSegmentIndex = 0
-        seg.backgroundColor = surfaceBg
-        seg.selectedSegmentTintColor = gold
-        seg.setTitleTextAttributes([.foregroundColor: UIColor.lightGray, .font: UIFont.systemFont(ofSize: 12, weight: .semibold)], for: .normal)
-        seg.setTitleTextAttributes([.foregroundColor: obsidianBg, .font: UIFont.systemFont(ofSize: 12, weight: .bold)], for: .selected)
-        seg.addTarget(self, action: #selector(modeChanged), for: .valueChanged)
-        seg.translatesAutoresizingMaskIntoConstraints = false
-        return seg
-    }()
-
-    private lazy var urlBarContainer: UIStackView = {
-        let stack = UIStackView()
-        stack.axis = .horizontal
-        stack.spacing = 6
-        stack.alignment = .center
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        return stack
-    }()
-
-    private lazy var backButton = makeIconButton("chevron.left", action: #selector(goBack))
-    private lazy var reloadButton = makeIconButton("arrow.clockwise", action: #selector(reloadPage))
-
-    private lazy var urlField: UITextField = {
-        let tf = UITextField()
-        tf.backgroundColor = surfaceBg
-        tf.textColor = .white
-        tf.tintColor = gold
-        tf.font = .systemFont(ofSize: 13)
-        tf.attributedPlaceholder = NSAttributedString(
-            string: "Enter URL or search...",
-            attributes: [.foregroundColor: UIColor(white: 0.65, alpha: 1)]
-        )
-        tf.layer.cornerRadius = 10
-        tf.layer.borderWidth = 1
-        tf.layer.borderColor = UIColor(white: 1, alpha: 0.14).cgColor
-        tf.autocapitalizationType = .none
-        tf.autocorrectionType = .no
-        tf.keyboardType = .URL
-        tf.returnKeyType = .go
-        tf.clearButtonMode = .whileEditing
-        tf.leftView = UIView(frame: CGRect(x: 0, y: 0, width: 10, height: 1))
-        tf.leftViewMode = .always
-        tf.delegate = self
-        tf.translatesAutoresizingMaskIntoConstraints = false
-        return tf
-    }()
-
-    private lazy var goButton: UIButton = {
-        let b = UIButton(type: .system)
-        b.setTitle("Go", for: .normal)
-        b.setTitleColor(obsidianBg, for: .normal)
-        b.backgroundColor = gold
-        b.titleLabel?.font = .systemFont(ofSize: 13, weight: .bold)
-        b.layer.cornerRadius = 10
-        b.addTarget(self, action: #selector(submitUrl), for: .touchUpInside)
-        b.translatesAutoresizingMaskIntoConstraints = false
-        return b
-    }()
-
-    private lazy var webContainer: UIView = {
-        let v = UIView()
-        v.backgroundColor = obsidianBg
-        v.translatesAutoresizingMaskIntoConstraints = false
-        return v
-    }()
-
+    private let contentContainer = UIView()
+    private let browserPanel = UIView()
     private var liveWebView: WKWebView!
-    private var workbenchWebView: WKWebView!
-    private var urlBarHeightConstraint: NSLayoutConstraint!
+    private var hubWebView: WKWebView!
+    private let proxyPanel = TrafficListPanelView(isProxyMode: true)
+    private let historyPanel = TrafficListPanelView(isProxyMode: false)
+    private let repeaterPanel = RepeaterPanelView()
+    private let aboutPanel = AboutPanelView()
 
-    private lazy var ttBadge: UIButton = {
-        let b = UIButton(type: .custom)
-        b.setTitle("TT", for: .normal)
-        b.setTitleColor(.white, for: .normal)
-        b.titleLabel?.font = .monospacedSystemFont(ofSize: 15, weight: .heavy)
-        b.backgroundColor = crimson
-        b.layer.cornerRadius = 27
-        b.layer.borderWidth = 1.5
-        b.layer.borderColor = UIColor(red: 0.97, green: 0.44, blue: 0.44, alpha: 0.9).cgColor
-        b.layer.shadowColor = crimson.cgColor
-        b.layer.shadowOpacity = 0.55
-        b.layer.shadowRadius = 10
-        b.layer.shadowOffset = .zero
-        b.addTarget(self, action: #selector(toggleTriggerTap), for: .touchUpInside)
-        let pan = UIPanGestureRecognizer(target: self, action: #selector(dragBadge(_:)))
-        b.addGestureRecognizer(pan)
-        b.translatesAutoresizingMaskIntoConstraints = false
-        return b
-    }()
+    private let bottomBar = UIView()
+    private var tabButtons: [UIButton] = []
+    private var browserChromeHeightConstraint: NSLayoutConstraint!
 
+    private let ttBadge = UIButton(type: .custom)
+    private let ttCountLabel = UILabel()
     private var badgeCenterX: NSLayoutConstraint!
     private var badgeCenterY: NSLayoutConstraint!
 
     override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
 
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        view.backgroundColor = obsidianBg
-        setupWebViews()
-        setupLayout()
-        loadWorkbench()
-        loadWelcomePage()
-        applyMode(.liveBrowser)
+    deinit {
+        liveWebView?.configuration.userContentController.removeScriptMessageHandler(forName: "t4xBridge")
     }
 
-    private func makeIconButton(_ systemName: String, action: Selector) -> UIButton {
-        let b = UIButton(type: .system)
-        let cfg = UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
-        b.setImage(UIImage(systemName: systemName, withConfiguration: cfg), for: .normal)
-        b.tintColor = .white
-        b.backgroundColor = surfaceBg
-        b.layer.cornerRadius = 10
-        b.layer.borderWidth = 1
-        b.layer.borderColor = UIColor(white: 1, alpha: 0.12).cgColor
-        b.addTarget(self, action: action, for: .touchUpInside)
-        b.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            b.widthAnchor.constraint(equalToConstant: 36),
-            b.heightAnchor.constraint(equalToConstant: 36)
-        ])
-        return b
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = T4xTheme.bg
+        setupWebViews()
+        setupHeader()
+        setupContentPanels()
+        setupBottomBar()
+        setupFloatingBadge()
+        bindStore()
+        loadHub()
+        loadWelcomePage()
+        switchTab(.browser)
     }
 
     private func loadTriggerTapUserScript() -> WKUserScript? {
@@ -226,8 +175,6 @@ final class MainViewController: UIViewController, WKNavigationDelegate, UITextFi
               let raw = try? String(contentsOf: url, encoding: .utf8) else {
             return nil
         }
-        // Start hidden until the user taps the floating TT badge.
-        // Unlike Android (which uses LocalProxy), iOS captures fetch/XHR/WS/SSE inside WKWebView directly.
         let wrapped = """
         (function(){
           try {
@@ -241,101 +188,420 @@ final class MainViewController: UIViewController, WKNavigationDelegate, UITextFi
     }
 
     private func setupWebViews() {
-        // Live browser with bundled TriggerTap userscript
         let liveCfg = WKWebViewConfiguration()
         liveCfg.allowsInlineMediaPlayback = true
         liveCfg.mediaTypesRequiringUserActionForPlayback = []
         liveCfg.preferences.javaScriptCanOpenWindowsAutomatically = false
-        let controller = WKUserContentController()
+
+        let ucc = WKUserContentController()
+        let captureScript = WKUserScript(
+            source: TrafficStore.captureBridgeJavaScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        )
+        ucc.addUserScript(captureScript)
+        ucc.add(WeakScriptMessageHandler(delegate: self), name: "t4xBridge")
         if let ttScript = loadTriggerTapUserScript() {
-            controller.addUserScript(ttScript)
+            ucc.addUserScript(ttScript)
         }
-        liveCfg.userContentController = controller
+        liveCfg.userContentController = ucc
+
         liveWebView = WKWebView(frame: .zero, configuration: liveCfg)
         liveWebView.navigationDelegate = self
         liveWebView.allowsBackForwardNavigationGestures = true
-        liveWebView.backgroundColor = obsidianBg
+        liveWebView.backgroundColor = T4xTheme.bg
         liveWebView.isOpaque = false
-        liveWebView.scrollView.backgroundColor = obsidianBg
+        liveWebView.scrollView.backgroundColor = T4xTheme.bg
         liveWebView.translatesAutoresizingMaskIntoConstraints = false
 
-        // Offline bundled T4xSuite React Workbench
-        let wbCfg = WKWebViewConfiguration()
-        wbCfg.setURLSchemeHandler(schemeHandler, forURLScheme: "t4x")
-        wbCfg.allowsInlineMediaPlayback = true
-        wbCfg.defaultWebpagePreferences.allowsContentJavaScript = true
-        workbenchWebView = WKWebView(frame: .zero, configuration: wbCfg)
-        workbenchWebView.backgroundColor = obsidianBg
-        workbenchWebView.isOpaque = false
-        workbenchWebView.scrollView.backgroundColor = obsidianBg
-        workbenchWebView.translatesAutoresizingMaskIntoConstraints = false
+        let hubCfg = WKWebViewConfiguration()
+        hubCfg.setURLSchemeHandler(schemeHandler, forURLScheme: "t4x")
+        hubCfg.allowsInlineMediaPlayback = true
+        hubCfg.defaultWebpagePreferences.allowsContentJavaScript = true
+        hubWebView = WKWebView(frame: .zero, configuration: hubCfg)
+        hubWebView.backgroundColor = T4xTheme.bg
+        hubWebView.isOpaque = false
+        hubWebView.scrollView.backgroundColor = T4xTheme.bg
+        hubWebView.translatesAutoresizingMaskIntoConstraints = false
     }
 
-    private func setupLayout() {
-        view.addSubview(topBar)
-        topBar.addSubview(modeSegment)
-        topBar.addSubview(urlBarContainer)
+    private func setupHeader() {
+        headerBar.backgroundColor = T4xTheme.bg
+        headerBar.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(headerBar)
 
-        urlBarContainer.addArrangedSubview(backButton)
-        urlBarContainer.addArrangedSubview(urlField)
-        urlBarContainer.addArrangedSubview(goButton)
-        urlBarContainer.addArrangedSubview(reloadButton)
+        let brandPill = UIView()
+        brandPill.backgroundColor = T4xTheme.surface
+        brandPill.layer.cornerRadius = 18
+        brandPill.layer.borderWidth = 1
+        brandPill.layer.borderColor = T4xTheme.border.cgColor
+        brandPill.translatesAutoresizingMaskIntoConstraints = false
+        headerBar.addSubview(brandPill)
 
-        view.addSubview(webContainer)
-        webContainer.addSubview(liveWebView)
-        webContainer.addSubview(workbenchWebView)
-        view.addSubview(ttBadge)
+        let logo = UIImageView()
+        if let webRoot = Bundle.main.resourceURL?.appendingPathComponent("web/pwa-192x192.png"),
+           let img = UIImage(contentsOfFile: webRoot.path) {
+            logo.image = img
+        }
+        logo.contentMode = .scaleAspectFit
+        logo.layer.cornerRadius = 12
+        logo.layer.masksToBounds = true
+        logo.translatesAutoresizingMaskIntoConstraints = false
 
-        urlBarHeightConstraint = urlBarContainer.heightAnchor.constraint(equalToConstant: 40)
+        let wordmark = UILabel()
+        wordmark.text = "T4XSUITE"
+        wordmark.font = .systemFont(ofSize: 15, weight: .heavy)
+        wordmark.textColor = T4xTheme.gold
+        wordmark.translatesAutoresizingMaskIntoConstraints = false
 
-        badgeCenterX = ttBadge.centerXAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -38)
-        badgeCenterY = ttBadge.centerYAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -90)
+        statusDot.backgroundColor = T4xTheme.emerald
+        statusDot.layer.cornerRadius = 4.5
+        statusDot.translatesAutoresizingMaskIntoConstraints = false
+
+        brandPill.addSubview(logo)
+        brandPill.addSubview(wordmark)
+        brandPill.addSubview(statusDot)
+
+        // Browser URL + action toolbar (collapses on non-Browser tabs)
+        browserChrome.axis = .vertical
+        browserChrome.spacing = 6
+        browserChrome.translatesAutoresizingMaskIntoConstraints = false
+        headerBar.addSubview(browserChrome)
+
+        let urlRow = UIStackView()
+        urlRow.axis = .horizontal
+        urlRow.spacing = 6
+        urlRow.alignment = .center
+
+        let backBtn = makeSmallIconButton("chevron.left", action: #selector(goBack))
+        urlField.backgroundColor = T4xTheme.surface
+        urlField.textColor = T4xTheme.text
+        urlField.tintColor = T4xTheme.gold
+        urlField.font = .systemFont(ofSize: 13)
+        urlField.attributedPlaceholder = NSAttributedString(
+            string: "Search or enter URL...",
+            attributes: [.foregroundColor: T4xTheme.muted]
+        )
+        urlField.layer.cornerRadius = 10
+        urlField.layer.borderWidth = 1
+        urlField.layer.borderColor = T4xTheme.border.cgColor
+        urlField.autocapitalizationType = .none
+        urlField.autocorrectionType = .no
+        urlField.keyboardType = .URL
+        urlField.returnKeyType = .go
+        urlField.clearButtonMode = .whileEditing
+        urlField.leftView = UIView(frame: CGRect(x: 0, y: 0, width: 10, height: 1))
+        urlField.leftViewMode = .always
+        urlField.delegate = self
+
+        let goBtn = UIButton(type: .system)
+        goBtn.setTitle("Go", for: .normal)
+        goBtn.setTitleColor(T4xTheme.bg, for: .normal)
+        goBtn.backgroundColor = T4xTheme.gold
+        goBtn.titleLabel?.font = .systemFont(ofSize: 13, weight: .bold)
+        goBtn.layer.cornerRadius = 10
+        goBtn.addTarget(self, action: #selector(submitUrl), for: .touchUpInside)
+
+        urlRow.addArrangedSubview(backBtn)
+        urlRow.addArrangedSubview(urlField)
+        urlRow.addArrangedSubview(goBtn)
+
+        let actionRow = UIStackView()
+        actionRow.axis = .horizontal
+        actionRow.spacing = 6
+        actionRow.distribution = .fillProportionally
+
+        let reloadBtn = makeToolbarPill("Reload", tint: T4xTheme.text, borderColor: T4xTheme.border, action: #selector(reloadPage))
+        let sourceBtn = makeToolbarPill("Source", tint: T4xTheme.text, borderColor: T4xTheme.border, action: #selector(showSource))
+        mobileToggleBtn.setTitle("Mobile", for: .normal)
+        mobileToggleBtn.setTitleColor(T4xTheme.text, for: .normal)
+        mobileToggleBtn.backgroundColor = T4xTheme.surface
+        mobileToggleBtn.titleLabel?.font = .systemFont(ofSize: 11, weight: .semibold)
+        mobileToggleBtn.layer.cornerRadius = 9
+        mobileToggleBtn.layer.borderWidth = 1
+        mobileToggleBtn.layer.borderColor = T4xTheme.border.cgColor
+        mobileToggleBtn.addTarget(self, action: #selector(toggleDesktopMode), for: .touchUpInside)
+
+        let clearBtn = makeToolbarPill("Clear", tint: T4xTheme.gold, borderColor: T4xTheme.gold.withAlphaComponent(0.5), action: #selector(clearBrowserData))
+
+        actionRow.addArrangedSubview(reloadBtn)
+        actionRow.addArrangedSubview(sourceBtn)
+        actionRow.addArrangedSubview(mobileToggleBtn)
+        actionRow.addArrangedSubview(clearBtn)
+
+        browserChrome.addArrangedSubview(urlRow)
+        browserChrome.addArrangedSubview(actionRow)
+
+        browserChromeHeightConstraint = browserChrome.heightAnchor.constraint(equalToConstant: 72)
 
         NSLayoutConstraint.activate([
-            topBar.topAnchor.constraint(equalTo: view.topAnchor),
-            topBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            topBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            headerBar.topAnchor.constraint(equalTo: view.topAnchor),
+            headerBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            headerBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
 
-            modeSegment.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
-            modeSegment.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
-            modeSegment.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12),
-            modeSegment.heightAnchor.constraint(equalToConstant: 32),
+            brandPill.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 4),
+            brandPill.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
+            brandPill.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12),
+            brandPill.heightAnchor.constraint(equalToConstant: 38),
 
-            urlBarContainer.topAnchor.constraint(equalTo: modeSegment.bottomAnchor, constant: 8),
-            urlBarContainer.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
-            urlBarContainer.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12),
-            urlBarContainer.bottomAnchor.constraint(equalTo: topBar.bottomAnchor, constant: -8),
-            urlBarHeightConstraint,
+            logo.leadingAnchor.constraint(equalTo: brandPill.leadingAnchor, constant: 8),
+            logo.centerYAnchor.constraint(equalTo: brandPill.centerYAnchor),
+            logo.widthAnchor.constraint(equalToConstant: 24),
+            logo.heightAnchor.constraint(equalToConstant: 24),
+
+            wordmark.centerXAnchor.constraint(equalTo: brandPill.centerXAnchor),
+            wordmark.centerYAnchor.constraint(equalTo: brandPill.centerYAnchor),
+
+            statusDot.trailingAnchor.constraint(equalTo: brandPill.trailingAnchor, constant: -12),
+            statusDot.centerYAnchor.constraint(equalTo: brandPill.centerYAnchor),
+            statusDot.widthAnchor.constraint(equalToConstant: 9),
+            statusDot.heightAnchor.constraint(equalToConstant: 9),
+
+            browserChrome.topAnchor.constraint(equalTo: brandPill.bottomAnchor, constant: 6),
+            browserChrome.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
+            browserChrome.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12),
+            browserChrome.bottomAnchor.constraint(equalTo: headerBar.bottomAnchor, constant: -6),
+            browserChromeHeightConstraint,
 
             urlField.heightAnchor.constraint(equalToConstant: 36),
-            goButton.widthAnchor.constraint(equalToConstant: 48),
-            goButton.heightAnchor.constraint(equalToConstant: 36),
-
-            webContainer.topAnchor.constraint(equalTo: topBar.bottomAnchor),
-            webContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            webContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            webContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-
-            liveWebView.topAnchor.constraint(equalTo: webContainer.topAnchor),
-            liveWebView.leadingAnchor.constraint(equalTo: webContainer.leadingAnchor),
-            liveWebView.trailingAnchor.constraint(equalTo: webContainer.trailingAnchor),
-            liveWebView.bottomAnchor.constraint(equalTo: webContainer.bottomAnchor),
-
-            workbenchWebView.topAnchor.constraint(equalTo: webContainer.topAnchor),
-            workbenchWebView.leadingAnchor.constraint(equalTo: webContainer.leadingAnchor),
-            workbenchWebView.trailingAnchor.constraint(equalTo: webContainer.trailingAnchor),
-            workbenchWebView.bottomAnchor.constraint(equalTo: webContainer.bottomAnchor),
-
-            ttBadge.widthAnchor.constraint(equalToConstant: 54),
-            ttBadge.heightAnchor.constraint(equalToConstant: 54),
-            badgeCenterX,
-            badgeCenterY
+            goBtn.widthAnchor.constraint(equalToConstant: 46),
+            goBtn.heightAnchor.constraint(equalToConstant: 36),
+            actionRow.heightAnchor.constraint(equalToConstant: 30)
         ])
     }
 
-    private func loadWorkbench() {
+    private func setupContentPanels() {
+        contentContainer.backgroundColor = T4xTheme.bg
+        contentContainer.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(contentContainer)
+
+        let panels: [UIView] = [browserPanel, proxyPanel, historyPanel, repeaterPanel, hubWebView, aboutPanel]
+        for p in panels {
+            p.translatesAutoresizingMaskIntoConstraints = false
+            contentContainer.addSubview(p)
+            NSLayoutConstraint.activate([
+                p.topAnchor.constraint(equalTo: contentContainer.topAnchor),
+                p.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
+                p.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
+                p.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor)
+            ])
+        }
+
+        browserPanel.addSubview(liveWebView)
+        NSLayoutConstraint.activate([
+            liveWebView.topAnchor.constraint(equalTo: browserPanel.topAnchor),
+            liveWebView.leadingAnchor.constraint(equalTo: browserPanel.leadingAnchor),
+            liveWebView.trailingAnchor.constraint(equalTo: browserPanel.trailingAnchor),
+            liveWebView.bottomAnchor.constraint(equalTo: browserPanel.bottomAnchor)
+        ])
+
+        let openInspector: (TrafficRecord) -> Void = { [weak self] rec in
+            guard let self else { return }
+            let vc = InspectorViewController(record: rec) { [weak self] chosen in
+                self?.repeaterPanel.loadRecord(chosen)
+                self?.switchTab(.repeater)
+            }
+            let nav = UINavigationController(rootViewController: vc)
+            nav.navigationBar.barStyle = .black
+            nav.navigationBar.tintColor = T4xTheme.gold
+            self.present(nav, animated: true)
+        }
+
+        let shareJSON: (String) -> Void = { [weak self] json in
+            guard let self else { return }
+            let ac = UIActivityViewController(activityItems: [json], applicationActivities: nil)
+            if let pop = ac.popoverPresentationController {
+                pop.sourceView = self.view
+                pop.sourceRect = CGRect(x: self.view.bounds.midX, y: self.view.bounds.midY, width: 1, height: 1)
+            }
+            self.present(ac, animated: true)
+        }
+
+        proxyPanel.onSelectRecord = openInspector
+        proxyPanel.onExportJSON = shareJSON
+        historyPanel.onSelectRecord = openInspector
+        historyPanel.onExportJSON = shareJSON
+
+        NSLayoutConstraint.activate([
+            contentContainer.topAnchor.constraint(equalTo: headerBar.bottomAnchor),
+            contentContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            contentContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
+    }
+
+    private func setupBottomBar() {
+        bottomBar.backgroundColor = T4xTheme.surface.withAlphaComponent(0.96)
+        bottomBar.layer.cornerRadius = 22
+        bottomBar.layer.borderWidth = 1
+        bottomBar.layer.borderColor = T4xTheme.border.cgColor
+        bottomBar.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(bottomBar)
+
+        let stack = UIStackView()
+        stack.axis = .horizontal
+        stack.distribution = .fillEqually
+        stack.alignment = .fill
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        bottomBar.addSubview(stack)
+
+        for tab in AppTab.allCases {
+            var cfg = UIButton.Configuration.plain()
+            cfg.imagePlacement = .top
+            cfg.imagePadding = 3
+            cfg.image = UIImage(
+                systemName: tab.symbolName,
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+            )
+            var attr = AttributeContainer()
+            attr.font = UIFont.systemFont(ofSize: 9.5, weight: .semibold)
+            cfg.attributedTitle = AttributedString(tab.title, attributes: attr)
+            cfg.baseForegroundColor = T4xTheme.muted
+            cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 2, bottom: 4, trailing: 2)
+
+            let btn = UIButton(configuration: cfg)
+            btn.tag = tab.rawValue
+            btn.layer.cornerRadius = 16
+            btn.addTarget(self, action: #selector(tabTapped(_:)), for: .touchUpInside)
+            tabButtons.append(btn)
+            stack.addArrangedSubview(btn)
+        }
+
+        NSLayoutConstraint.activate([
+            contentContainer.bottomAnchor.constraint(equalTo: bottomBar.topAnchor, constant: -6),
+            bottomBar.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 10),
+            bottomBar.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -10),
+            bottomBar.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -4),
+            bottomBar.heightAnchor.constraint(equalToConstant: 56),
+
+            stack.topAnchor.constraint(equalTo: bottomBar.topAnchor, constant: 4),
+            stack.bottomAnchor.constraint(equalTo: bottomBar.bottomAnchor, constant: -4),
+            stack.leadingAnchor.constraint(equalTo: bottomBar.leadingAnchor, constant: 4),
+            stack.trailingAnchor.constraint(equalTo: bottomBar.trailingAnchor, constant: -4)
+        ])
+    }
+
+    private func setupFloatingBadge() {
+        ttBadge.setTitle("TT", for: .normal)
+        ttBadge.setTitleColor(.white, for: .normal)
+        ttBadge.titleLabel?.font = .monospacedSystemFont(ofSize: 15, weight: .heavy)
+        ttBadge.backgroundColor = T4xTheme.crimson
+        ttBadge.layer.cornerRadius = 26
+        ttBadge.layer.borderWidth = 1.5
+        ttBadge.layer.borderColor = UIColor(red: 0.97, green: 0.44, blue: 0.44, alpha: 0.9).cgColor
+        ttBadge.layer.shadowColor = T4xTheme.crimson.cgColor
+        ttBadge.layer.shadowOpacity = 0.55
+        ttBadge.layer.shadowRadius = 10
+        ttBadge.layer.shadowOffset = .zero
+        ttBadge.addTarget(self, action: #selector(toggleTriggerTap), for: .touchUpInside)
+        ttBadge.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(dragBadge(_:))))
+        ttBadge.translatesAutoresizingMaskIntoConstraints = false
+
+        ttCountLabel.text = "0"
+        ttCountLabel.font = .monospacedSystemFont(ofSize: 9, weight: .bold)
+        ttCountLabel.textColor = .white
+        ttCountLabel.backgroundColor = T4xTheme.bg
+        ttCountLabel.textAlignment = .center
+        ttCountLabel.layer.cornerRadius = 9
+        ttCountLabel.layer.masksToBounds = true
+        ttCountLabel.layer.borderWidth = 1
+        ttCountLabel.layer.borderColor = T4xTheme.gold.cgColor
+        ttCountLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        view.addSubview(ttBadge)
+        ttBadge.addSubview(ttCountLabel)
+
+        badgeCenterX = ttBadge.centerXAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -38)
+        badgeCenterY = ttBadge.centerYAnchor.constraint(equalTo: bottomBar.topAnchor, constant: -48)
+
+        NSLayoutConstraint.activate([
+            ttBadge.widthAnchor.constraint(equalToConstant: 52),
+            ttBadge.heightAnchor.constraint(equalToConstant: 52),
+            badgeCenterX,
+            badgeCenterY,
+
+            ttCountLabel.topAnchor.constraint(equalTo: ttBadge.topAnchor, constant: -4),
+            ttCountLabel.trailingAnchor.constraint(equalTo: ttBadge.trailingAnchor, constant: 4),
+            ttCountLabel.heightAnchor.constraint(equalToConstant: 18),
+            ttCountLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 20)
+        ])
+    }
+
+    private func bindStore() {
+        TrafficStore.shared.onChange = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let count = TrafficStore.shared.records.count
+                self.ttCountLabel.text = count > 999 ? "999+" : "\(count)"
+                self.statusDot.backgroundColor = TrafficStore.shared.captureEnabled ? T4xTheme.emerald : T4xTheme.amber
+                self.proxyPanel.refresh()
+                self.historyPanel.refresh()
+                self.aboutPanel.refresh()
+            }
+        }
+    }
+
+    private func makeSmallIconButton(_ symbol: String, action: Selector) -> UIButton {
+        let b = UIButton(type: .system)
+        let cfg = UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+        b.setImage(UIImage(systemName: symbol, withConfiguration: cfg), for: .normal)
+        b.tintColor = T4xTheme.text
+        b.backgroundColor = T4xTheme.surface
+        b.layer.cornerRadius = 10
+        b.layer.borderWidth = 1
+        b.layer.borderColor = T4xTheme.border.cgColor
+        b.addTarget(self, action: action, for: .touchUpInside)
+        b.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            b.widthAnchor.constraint(equalToConstant: 36),
+            b.heightAnchor.constraint(equalToConstant: 36)
+        ])
+        return b
+    }
+
+    private func makeToolbarPill(_ title: String, tint: UIColor, borderColor: UIColor, action: Selector) -> UIButton {
+        let b = UIButton(type: .system)
+        b.setTitle(title, for: .normal)
+        b.setTitleColor(tint, for: .normal)
+        b.backgroundColor = T4xTheme.surface
+        b.titleLabel?.font = .systemFont(ofSize: 11, weight: .semibold)
+        b.layer.cornerRadius = 9
+        b.layer.borderWidth = 1
+        b.layer.borderColor = borderColor.cgColor
+        b.addTarget(self, action: action, for: .touchUpInside)
+        return b
+    }
+
+    private func switchTab(_ tab: AppTab) {
+        activeTab = tab
+        browserPanel.isHidden = (tab != .browser)
+        proxyPanel.isHidden = (tab != .proxy)
+        historyPanel.isHidden = (tab != .history)
+        repeaterPanel.isHidden = (tab != .repeater)
+        hubWebView.isHidden = (tab != .hub)
+        aboutPanel.isHidden = (tab != .about)
+
+        let isBrowser = (tab == .browser)
+        browserChrome.isHidden = !isBrowser
+        browserChromeHeightConstraint.constant = isBrowser ? 72 : 0
+        ttBadge.isHidden = !isBrowser
+
+        for btn in tabButtons {
+            let selected = (btn.tag == tab.rawValue)
+            var cfg = btn.configuration
+            cfg?.baseForegroundColor = selected ? T4xTheme.gold : T4xTheme.muted
+            btn.configuration = cfg
+            btn.backgroundColor = selected ? T4xTheme.goldSoft : .clear
+        }
+
+        if tab == .proxy { proxyPanel.refresh() }
+        if tab == .history { historyPanel.refresh() }
+        if tab == .about { aboutPanel.refresh() }
+        view.layoutIfNeeded()
+    }
+
+    private func loadHub() {
         if let url = URL(string: "t4x://app/index.html") {
-            workbenchWebView.load(URLRequest(url: url))
+            hubWebView.load(URLRequest(url: url))
         }
     }
 
@@ -348,29 +614,22 @@ final class MainViewController: UIViewController, WKNavigationDelegate, UITextFi
                display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;text-align:center;}
           .card{max-width:340px;background:#121720;border:1px solid rgba(214,181,109,.35);border-radius:20px;padding:24px;}
           h1{margin:0 0 8px;font-size:20px;color:#d6b56d;letter-spacing:.08em;}
-          p{margin:0;font-size:13px;line-height:1.55;color:#c5d0dc;}
+          p{margin:0;font-size:13px;line-height:1.6;color:#c5d0dc;}
+          b{color:#fff;}
         </style></head><body><div class="card">
-          <h1>T4XSUITE iOS</h1>
-          <p>Enter any website URL in the bar above, then tap the red <b>TT</b> badge to open TriggerTap v7.2.3 on iPhone.<br><br>
-          Switch to <b>Workbench</b> at the top for History, Repeater, Decoder, Comparer &amp; Hub.</p>
+          <h1>T4X BROWSER</h1>
+          <p>Open any website above. All <b>HTTP, HTTPS, WebSocket &amp; SSE</b> requests are captured live into <b>Proxy</b> and <b>History</b>.<br><br>
+          Tap the red <b>TT</b> badge to launch <b>TriggerTap v7.2.3</b> directly on the page.</p>
         </div></body></html>
         """
         liveWebView.loadHTMLString(html, baseURL: nil)
     }
 
-    private func applyMode(_ next: Mode) {
-        mode = next
-        let isLive = (next == .liveBrowser)
-        liveWebView.isHidden = !isLive
-        workbenchWebView.isHidden = isLive
-        urlBarContainer.isHidden = !isLive
-        ttBadge.isHidden = !isLive
-        urlBarHeightConstraint.constant = isLive ? 40 : 0
-        view.layoutIfNeeded()
-    }
-
-    @objc private func modeChanged() {
-        applyMode(modeSegment.selectedSegmentIndex == 0 ? .liveBrowser : .workbench)
+    // MARK: - Actions
+    @objc private func tabTapped(_ sender: UIButton) {
+        if let tab = AppTab(rawValue: sender.tag) {
+            switchTab(tab)
+        }
     }
 
     @objc private func goBack() {
@@ -379,6 +638,41 @@ final class MainViewController: UIViewController, WKNavigationDelegate, UITextFi
 
     @objc private func reloadPage() {
         liveWebView.reload()
+    }
+
+    @objc private func showSource() {
+        let currentUrl = liveWebView.url?.absoluteString ?? "about:blank"
+        liveWebView.evaluateJavaScript("document.documentElement ? document.documentElement.outerHTML : ''") { [weak self] res, _ in
+            guard let self else { return }
+            let html = (res as? String) ?? ""
+            let vc = SourceViewController(pageUrl: currentUrl, sourceText: html)
+            let nav = UINavigationController(rootViewController: vc)
+            nav.navigationBar.barStyle = .black
+            nav.navigationBar.tintColor = T4xTheme.gold
+            self.present(nav, animated: true)
+        }
+    }
+
+    @objc private func toggleDesktopMode() {
+        desktopMode.toggle()
+        mobileToggleBtn.setTitle(desktopMode ? "Desktop" : "Mobile", for: .normal)
+        mobileToggleBtn.setTitleColor(desktopMode ? T4xTheme.gold : T4xTheme.text, for: .normal)
+        if desktopMode {
+            liveWebView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+        } else {
+            liveWebView.customUserAgent = nil
+        }
+        if let u = liveWebView.url, u.scheme?.hasPrefix("http") == true {
+            liveWebView.reload()
+        }
+    }
+
+    @objc private func clearBrowserData() {
+        let types = WKWebsiteDataStore.allWebsiteDataTypes()
+        WKWebsiteDataStore.default().removeData(ofTypes: types, modifiedSince: Date(timeIntervalSince1970: 0)) { [weak self] in
+            TrafficStore.shared.clear()
+            self?.loadWelcomePage()
+        }
     }
 
     @objc private func submitUrl() {
@@ -405,7 +699,7 @@ final class MainViewController: UIViewController, WKNavigationDelegate, UITextFi
 
     @objc private func toggleTriggerTap() {
         let js = "(function(){var c=window.__TT_ANDROID_CTRL__;return (c&&typeof c.toggleHud==='function')?c.toggleHud():'missing';})();"
-        liveWebView.evaluateJavascriptCompat(js) { [weak self] result, _ in
+        liveWebView.evaluateJavaScript(js) { [weak self] result, _ in
             guard let self else { return }
             let state = (result as? String)?.trimmingCharacters(in: CharacterSet(charactersIn: "\"")) ?? ""
             if state == "shown" {
@@ -425,12 +719,20 @@ final class MainViewController: UIViewController, WKNavigationDelegate, UITextFi
     }
 
     @objc private func dragBadge(_ gesture: UIPanGestureRecognizer) {
-        let translation = gesture.translation(in: view)
-        badgeCenterX.constant += translation.x
-        badgeCenterY.constant += translation.y
+        let t = gesture.translation(in: view)
+        badgeCenterX.constant += t.x
+        badgeCenterY.constant += t.y
         gesture.setTranslation(.zero, in: view)
     }
 
+    // MARK: - WKScriptMessageHandler
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "t4xBridge", let dict = message.body as? [String: Any] else { return }
+        guard let rec = TrafficStore.parseBridgePayload(dict) else { return }
+        TrafficStore.shared.add(rec)
+    }
+
+    // MARK: - WKNavigationDelegate
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         guard webView === liveWebView, let s = webView.url?.absoluteString, s.hasPrefix("http") else { return }
         urlField.text = s
@@ -440,16 +742,10 @@ final class MainViewController: UIViewController, WKNavigationDelegate, UITextFi
         guard webView === liveWebView, let s = webView.url?.absoluteString, s.hasPrefix("http") else { return }
         urlField.text = s
         if hudOpenedByUser {
-            webView.evaluateJavascriptCompat(
+            webView.evaluateJavaScript(
                 "(function(){var c=window.__TT_ANDROID_CTRL__;if(c&&!c._userClosed&&typeof c.showHud==='function')c.showHud();})();",
-                completion: nil
+                completionHandler: nil
             )
         }
-    }
-}
-
-private extension WKWebView {
-    func evaluateJavascriptCompat(_ script: String, completion: ((Any?, Error?) -> Void)?) {
-        evaluateJavaScript(script, completionHandler: completion)
     }
 }

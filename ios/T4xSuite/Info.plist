@@ -27,6 +27,8 @@
     <key>NSAllowsArbitraryLoads</key>
     <true/>
   </dict>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>T4xSuite connects to local development servers and test endpoints you enter in the browser or repeater.</string>
   <key>UIFileSharingEnabled</key>
   <true/>
   <key>LSSupportsOpeningDocumentsInPlace</key>
